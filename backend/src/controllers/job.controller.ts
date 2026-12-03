@@ -144,17 +144,34 @@ const createJobSchema = z.object({
     answer: z.string().optional().default(''),
   })).default([]),
   contentHtml: z.string().trim().min(10),
-  status: z.enum(['DRAFT', 'PUBLISHED', 'PAUSED', 'CLOSED', 'ARCHIVED']).default('DRAFT'),
+  status: z.enum(['DRAFT', 'PUBLISHED', 'PAUSED', 'FILLED', 'CLOSED', 'ARCHIVED']).default('DRAFT'),
   closingDate: z.coerce.date().optional().nullable(),
 });
 
 const slugify = (text: string): string => {
   return text
+    .replace(/\s*\(copy(?:\s*\d+)?\)\s*$/i, '')
     .toLowerCase()
     .trim()
     .replace(/[^\w\s-]/g, '')
     .replace(/[\s_-]+/g, '-')
+    .replace(/-copy(?:-\d+)?$/i, '')
     .replace(/^-+|-+$/g, '');
+};
+
+const buildJobLookupAliases = (slugParam: string): string[] => {
+  const aliases = new Set<string>([slugParam]);
+  const oeMatch = slugParam.match(/(?:^|-)oe-(\d{4})-(\d+)$/i);
+  if (oeMatch) {
+    const year = oeMatch[1];
+    const num = parseInt(oeMatch[2], 10);
+    if (!Number.isNaN(num)) {
+      aliases.add(`OE-${year}-${String(num).padStart(5, '0')}`);
+      aliases.add(`OE-${year}-${String(num).padStart(3, '0')}`);
+      aliases.add(`OE-${year}-${String(num)}`);
+    }
+  }
+  return Array.from(aliases);
 };
 
 // 1. Get Public / Filtered Jobs (Cached & Lean Field Selection)
@@ -300,6 +317,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
           status: true,
           views: true,
           publishedAt: true,
+          closingDate: true,
           createdAt: true,
           client: {
             select: { id: true, companyName: true, industry: true },
@@ -355,11 +373,18 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
       return;
     }
 
+    const lookupValues = buildJobLookupAliases(slug);
     const job = await prisma.job.findFirst({
       where: {
         AND: [
-          { OR: [{ slug }, { id: slug }, { jobCode: slug }] },
-          ...(isStaff ? [] : [{ status: 'PUBLISHED' as const }]),
+          {
+            OR: [
+              { slug: { in: lookupValues } },
+              { id: slug },
+              { jobCode: { in: lookupValues } },
+            ],
+          },
+          ...(isStaff ? [] : [{ status: { in: ['PUBLISHED', 'FILLED', 'CLOSED', 'ARCHIVED'] as ('PUBLISHED' | 'FILLED' | 'CLOSED' | 'ARCHIVED')[] } }]),
         ],
       },
       include: {
@@ -446,13 +471,16 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
       const slug = `${baseSlug}-${jobCode.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
 
       try {
+        const now = new Date();
+        const defaultClosing = data.closingDate ?? (data.status === 'PUBLISHED' ? new Date(now.getTime() + 30 * 86400_000) : null);
         newJob = await prisma.job.create({
           data: {
             ...data,
             jobCode,
             slug,
             createdById: userId,
-            publishedAt: data.status === 'PUBLISHED' ? new Date() : null,
+            publishedAt: data.status === 'PUBLISHED' ? now : null,
+            closingDate: defaultClosing,
           },
         });
         break;
@@ -530,6 +558,7 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       'status',
       'views',
       'publishedAt',
+      'closingDate',
       'metaTitle',
       'metaDescription',
     ];
@@ -640,6 +669,10 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       updateData.vacancies = Math.max(1, Math.round(Number(body.vacancies) || 1));
     }
 
+    if (body.closingDate !== undefined) {
+      updateData.closingDate = body.closingDate ? new Date(body.closingDate) : null;
+    }
+
     if (body.status === 'PUBLISHED' && existing.status !== 'PUBLISHED' && body.publishedAt === undefined) {
       updateData.publishedAt = new Date();
     }
@@ -674,7 +707,7 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
 
     if (updatedJob.status === 'PUBLISHED') {
       notifyJobUrlUpdated(updatedJob.slug);
-    } else if (updatedJob.status === 'CLOSED' || updatedJob.status === 'ARCHIVED') {
+    } else if (updatedJob.status === 'CLOSED' || updatedJob.status === 'FILLED' || updatedJob.status === 'ARCHIVED') {
       notifyJobUrlDeleted(updatedJob.slug);
     }
     sendSuccess(res, { job: updatedJob }, 'Job updated successfully');

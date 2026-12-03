@@ -39,6 +39,7 @@ enum JobStatus {
   DRAFT
   PUBLISHED
   PAUSED
+  FILLED
   CLOSED
   ARCHIVED
 }
