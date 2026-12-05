@@ -94,4 +94,11 @@ export const config = {
     dir: path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads'),
     maxFileSizeMb: parseInt(process.env.MAX_FILE_SIZE_MB || '5', 10),
   },
+
+  firebase: {
+    projectId: (process.env.FIREBASE_PROJECT_ID || '').trim(),
+    serviceAccountRaw: (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim(),
+    required: (process.env.FIREBASE_REQUIRED || '').trim().toLowerCase() === 'true',
+    emulatorHost: (process.env.FIRESTORE_EMULATOR_HOST || '').trim(),
+  },
 };

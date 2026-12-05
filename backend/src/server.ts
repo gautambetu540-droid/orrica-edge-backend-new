@@ -5,6 +5,11 @@ import path from 'path';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { config } from './config';
+import {
+  initializeFirebase,
+  getFirebaseStatus,
+  verifyFirebaseConnection,
+} from './config/firebase';
 import { errorHandler } from './middlewares/error.middleware';
 import { prisma } from './prisma/client';
 
@@ -148,6 +153,9 @@ app.get(['/health', '/api/health', '/health/ready', '/api/health/ready'], async 
 
   const isHealthy = dbStatus === 'connected';
   const statusCode = isHealthy ? 200 : 503;
+  const firebaseStatus = getFirebaseStatus();
+  const shouldProbeFirebase = String(req.query.probeFirebase || '').toLowerCase() === 'true';
+  const firebaseProbe = shouldProbeFirebase ? await verifyFirebaseConnection(3000) : null;
 
   res.status(statusCode).json({
     status: isHealthy ? 'ok' : 'degraded',
@@ -160,6 +168,32 @@ app.get(['/health', '/api/health', '/health/ready', '/api/health/ready'], async 
       latencyMs: dbLatencyMs,
       ...(dbError ? { error: dbError } : {}),
     },
+    firebase: firebaseProbe
+      ? {
+          ...firebaseStatus,
+          probe: {
+            ok: firebaseProbe.ok,
+            status: firebaseProbe.status,
+            latencyMs: firebaseProbe.latencyMs,
+            collectionsCount: firebaseProbe.collectionsCount,
+            ...(firebaseProbe.error ? { error: firebaseProbe.error } : {}),
+          },
+        }
+      : firebaseStatus,
+  });
+});
+
+app.get(['/health/firebase', '/api/health/firebase'], async (_req, res) => {
+  const probe = await verifyFirebaseConnection(4000);
+  const statusCode = probe.status === 'error' ? 503 : 200;
+
+  res.status(statusCode).json({
+    status: probe.status,
+    configured: probe.configured,
+    projectId: probe.projectId,
+    latencyMs: probe.latencyMs,
+    collectionsCount: probe.collectionsCount,
+    ...(probe.error && config.nodeEnv !== 'production' ? { error: probe.error } : {}),
   });
 });
 
@@ -263,6 +297,18 @@ const startServer = async () => {
     await repairLegacyClientNames();
     await ensureDefaultUniversalForm();
     validateEmailConfig();
+
+    const firebaseApp = initializeFirebase();
+    if (firebaseApp) {
+      const fbStatus = getFirebaseStatus();
+      console.log(
+        `[FIREBASE] Admin SDK initialized securely | Project: ${fbStatus.projectId} | Source: ${fbStatus.source} | Account: ${fbStatus.clientEmailMasked || 'emulator'}`
+      );
+    } else {
+      console.log(
+        '[FIREBASE NOTICE] FIREBASE_SERVICE_ACCOUNT not set yet; PostgreSQL/Prisma remains active primary datastore.'
+      );
+    }
   } catch (err) {
     console.error('[STARTUP] Initialization warning:', err);
   }

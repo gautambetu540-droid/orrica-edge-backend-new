@@ -1,0 +1,77 @@
+export type DataStoreMode = 'postgres' | 'dual' | 'firestore';
+
+export type DataDomain =
+  | 'auth'
+  | 'users'
+  | 'clients'
+  | 'jobs'
+  | 'candidates'
+  | 'applications'
+  | 'interviews'
+  | 'assessments'
+  | 'dashboard'
+  | 'blogs'
+  | 'inquiries'
+  | 'publicForms'
+  | 'universalForms'
+  | 'notifications'
+  | 'emailTemplates'
+  | 'auditLogs';
+
+export interface DataStoreStatus {
+  mode: DataStoreMode;
+  primaryReadStore: 'postgres' | 'firestore';
+  firestoreReadDomains: DataDomain[];
+  dualWriteEnabled: boolean;
+}
+
+const VALID_MODES: ReadonlySet<string> = new Set(['postgres', 'dual', 'firestore']);
+
+const VALID_DOMAINS: ReadonlySet<string> = new Set([
+  'auth',
+  'users',
+  'clients',
+  'jobs',
+  'candidates',
+  'applications',
+  'interviews',
+  'assessments',
+  'dashboard',
+  'blogs',
+  'inquiries',
+  'publicForms',
+  'universalForms',
+  'notifications',
+  'emailTemplates',
+  'auditLogs',
+]);
+
+/**
+ * Resolves the active datastore routing mode.
+ * Defaults strictly to "postgres" until Phase 2-4 parity testing and explicit cutover sign-off.
+ */
+export const getDataStoreStatus = (): DataStoreStatus => {
+  const rawMode = (process.env.DATA_STORE_MODE || 'postgres').trim().toLowerCase();
+  const mode: DataStoreMode = VALID_MODES.has(rawMode) ? (rawMode as DataStoreMode) : 'postgres';
+
+  const rawDomains = (process.env.FIRESTORE_READ_DOMAINS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => VALID_DOMAINS.has(item)) as DataDomain[];
+
+  return {
+    mode,
+    primaryReadStore: mode === 'firestore' ? 'firestore' : 'postgres',
+    firestoreReadDomains: rawDomains,
+    dualWriteEnabled: mode === 'dual' || mode === 'firestore',
+  };
+};
+
+export const shouldReadFromFirestore = (domain: DataDomain): boolean => {
+  const status = getDataStoreStatus();
+  if (status.mode === 'firestore') return true;
+  if (status.mode === 'dual') {
+    return status.firestoreReadDomains.includes(domain);
+  }
+  return false;
+};

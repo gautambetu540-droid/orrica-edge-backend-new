@@ -2,6 +2,11 @@ node_modules/
 dist/
 .env
 uploads/
+backups/
+*.backup.json
+*firebase-adminsdk*.json
+serviceAccount*.json
+firebase-credentials*.json
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
