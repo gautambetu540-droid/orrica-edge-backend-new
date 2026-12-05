@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
+import { listPublishedFirestoreBlogs } from '../repositories/firestorePublishedBlogRepository';
 import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { sendSuccess, sendError } from '../utils/response';
@@ -76,6 +77,11 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
 
     const categoryValue = typeof category === 'string' ? category.trim() : '';
     const searchValue = typeof search === 'string' ? search.trim() : '';
+    // Explicit staging-only opt-in; writes and other endpoints remain PostgreSQL.
+    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_LIST_ENABLED === 'true') {
+      sendSuccess(res, await listPublishedFirestoreBlogs(categoryValue, searchValue, pageNum, limitNum));
+      return;
+    }
     const cacheKey = `blogs:${categoryValue || 'all'}:${searchValue}:${pageNum}:${limitNum}`;
 
     const cached = cache.get(cacheKey);
