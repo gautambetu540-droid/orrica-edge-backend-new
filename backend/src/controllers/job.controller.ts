@@ -1,3 +1,4 @@
+import { findFirestorePublicJob } from '../repositories/firestorePublicJobDetailRepository';
 import { listFirestorePublicJobs } from '../repositories/firestorePublicJobRepository';
 import { listFirestoreSitemapJobs } from '../repositories/firestoreJobSitemapRepository';
 import { notifyJobUrlUpdated, notifyJobUrlDeleted } from '../services/googleIndexing.service';
@@ -374,6 +375,12 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN' || userRole === 'SUB_ADMIN';
     const isRecruiter = userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER';
     const isStaff = isAdmin || isRecruiter || userRole === 'TEAM_LEADER';
+    if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_DETAIL_ENABLED === 'true') {
+      const job = await findFirestorePublicJob(slug, buildJobLookupAliases(slug));
+      if (!job) { sendError(res, 'Job not found', 404); return; }
+      sendSuccess(res, { job });
+      return;
+    }
     const scope = isAdmin ? req.user!.role : isStaff ? `staff:${req.user!.userId}` : 'public';
     const cacheKey = `job:slug:${slug}:${scope}`;
     const cachedJob = cache.get(cacheKey) as unknown as ({ id: string } & Record<string, unknown>) | null;
