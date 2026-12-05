@@ -33,4 +33,4 @@ jobs:
       - run: npx tsx src/scripts/test-firestore-read-repository.ts
       - run: |
           echo '{"emulators":{"firestore":{"host":"127.0.0.1","port":8080},"ui":{"enabled":false}}}' > /tmp/orrica-firebase-ci.json
-          npx --yes firebase-tools@14 emulators:exec --config /tmp/orrica-firebase-ci.json --only firestore --project demo-orrica-create-test "npx tsx src/scripts/test-firestore-create-repository.ts && npx tsx src/scripts/test-firestore-replace-repository.ts && npx tsx src/scripts/test-firestore-delete-repository.ts"
+          npx --yes firebase-tools@14 emulators:exec --config /tmp/orrica-firebase-ci.json --only firestore --project demo-orrica-create-test "npx tsx src/scripts/test-firestore-create-repository.ts && npx tsx src/scripts/test-firestore-replace-repository.ts && npx tsx src/scripts/test-firestore-delete-repository.ts && npx tsx src/scripts/test-firestore-recruiter-job-repository.ts"
