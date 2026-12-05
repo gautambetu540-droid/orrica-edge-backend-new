@@ -1,3 +1,4 @@
+import { findPublishedFirestoreBlog } from '../repositories/firestoreBlogDetailRepository';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { listPublishedFirestoreBlogs } from '../repositories/firestorePublishedBlogRepository';
@@ -190,6 +191,12 @@ export const getAdminBlogPosts = async (req: Request, res: Response, next: NextF
 export const getBlogPostBySlug = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { slug } = req.params;
+    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_DETAIL_ENABLED === 'true') {
+      const result = await findPublishedFirestoreBlog(slug);
+      if (!result) { sendError(res, 'Article not found', 404); return; }
+      sendSuccess(res, result);
+      return;
+    }
     const cacheKey = `blog:slug:${slug}`;
     const cached = cache.get(cacheKey) as CachedBlogResult | undefined;
 
