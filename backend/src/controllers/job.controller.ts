@@ -1,3 +1,4 @@
+import { listFirestorePublicJobs } from '../repositories/firestorePublicJobRepository';
 import { listFirestoreSitemapJobs } from '../repositories/firestoreJobSitemapRepository';
 import { notifyJobUrlUpdated, notifyJobUrlDeleted } from '../services/googleIndexing.service';
 import { Request, Response, NextFunction } from 'express';
@@ -247,6 +248,11 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const isRecruiter = userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER';
     const isTeamLeader = userRole === 'TEAM_LEADER';
     const isStaff = isAdmin || isRecruiter || isTeamLeader;
+
+    if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_LIST_ENABLED === 'true') {
+      sendSuccess(res, await listFirestorePublicJobs({search,department,category,location,workMode,employmentType}, pageNum || 1, limitNum || 10));
+      return;
+    }
 
     const where: any = {};
     if (isStaff) {
