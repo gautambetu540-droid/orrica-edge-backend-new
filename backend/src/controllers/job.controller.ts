@@ -1,3 +1,4 @@
+import { listFirestoreSitemapJobs } from '../repositories/firestoreJobSitemapRepository';
 import { notifyJobUrlUpdated, notifyJobUrlDeleted } from '../services/googleIndexing.service';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -193,6 +194,10 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const isSitemap = fields === 'sitemap' || req.path === '/sitemap' || req.originalUrl?.includes('/jobs/sitemap');
 
     if (isSitemap) {
+      if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_SITEMAP_ENABLED === 'true') {
+        sendSuccess(res, await listFirestoreSitemapJobs());
+        return;
+      }
       const sitemapCacheKey = 'jobs:sitemap';
       const cachedSitemap = cache.get(sitemapCacheKey);
       if (cachedSitemap) {
