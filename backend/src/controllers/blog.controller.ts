@@ -1,3 +1,4 @@
+import { requireFirestoreDb } from '../config/firebase';
 import { findPublishedFirestoreBlog } from '../repositories/firestoreBlogDetailRepository';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -149,6 +150,15 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
 
 export const getAdminBlogPosts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_ADMIN_BLOG_LIST_ENABLED === 'true') {
+      const snapshot = await requireFirestoreDb().collection('blogPosts').get();
+      const fields = ['id','title','slug','category','excerpt','contentMarkdown','featuredImage','authorName','authorRole','readingTime','isFeatured','status','publishedAt','views','metaTitle','metaDescription','ogImage','createdAt','updatedAt'];
+      const posts = snapshot.docs.map(doc => doc.data())
+        .sort((a,b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')) || String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+        .map(row => Object.fromEntries(fields.map(key => [key,row[key] ?? null])));
+      sendSuccess(res, {posts,pagination:{total:posts.length,page:1,limit:posts.length || 1,totalPages:1}});
+      return;
+    }
     const posts = await prisma.blogPost.findMany({
       orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
       select: {
