@@ -26,7 +26,8 @@
     "test:firestore-resume": "tsx src/scripts/test-firestore-resume.ts",
     "seed:subadmin": "tsx src/scripts/seed-subadmin.ts",
     "test:email": "tsx src/scripts/test-email.ts",
-    "test:firebase": "tsx src/scripts/test-firebase-connection.ts"
+    "test:firebase": "tsx src/scripts/test-firebase-connection.ts",
+    "build:firestore": "prisma generate && tsc"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.712.0",
