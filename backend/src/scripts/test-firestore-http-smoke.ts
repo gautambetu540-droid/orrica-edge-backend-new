@@ -90,7 +90,7 @@ async function main() {
     const candidateRoute = '/api/candidates/' + encodeURIComponent(candidateId);
     await check(candidateRoute, admin, 200);
     await post('/api/candidates', admin, candidatePayload, 409);
-    await check(candidateRoute, token('SUB_ADMIN'), 404);
+    await check(candidateRoute, token('SUB_ADMIN'), 403);
     const mutate = async (method: string, bearer: string, expected: number, payload?: object) => {
       const response = await fetch(base + candidateRoute, { method, headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, ...(payload ? { body: JSON.stringify(payload) } : {}) });
       const result = await response.text();
