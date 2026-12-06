@@ -175,6 +175,19 @@ async function main() {
     await check('/api/dashboard/admin', token('ADMIN'), 200);
     await check('/api/dashboard/admin', recovered.data.token, 403);
     await check('/api/dashboard/tl', recovered.data.token, 403);
+    const payoutId = 'ci-payout';
+    await db.collection(FIRESTORE_COLLECTIONS.payouts).doc(payoutId).set({ id: payoutId, amount: 2500, status: 'PENDING', createdAt: new Date().toISOString() });
+    const portal = async (bearer: string) => {
+      const response = await fetch(base + '/api/admin/portal-data', { headers: { Authorization: 'Bearer ' + bearer } });
+      const result = await response.text();
+      assert.equal(response.status, 200, result);
+      return JSON.parse(result).data;
+    };
+    assert.ok((await portal(admin)).payouts.some((p: any) => p.id === payoutId && p.amount === 2500));
+    const subPortal = await portal(token('SUB_ADMIN'));
+    assert.deepEqual(subPortal.payouts, []);
+    assert.deepEqual(subPortal.invoices, []);
+    await check('/api/admin/portal-data', recovered.data.token, 403);
     console.log('Firestore MFA enrollment, recovery and authenticated recruiter dashboard checks passed');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
