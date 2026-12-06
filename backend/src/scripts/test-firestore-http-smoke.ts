@@ -148,6 +148,17 @@ async function main() {
       assert.equal(response.status, expected, await response.text());
     }
     assert.equal((await db.collection(FIRESTORE_COLLECTIONS.interviews).doc(interviewId).get()).data()?.status, 'COMPLETED');
+    // Public application flow: closed jobs rejected, published jobs accept once.
+    const publicPayload = { jobId: job.id, fullName: 'CI Public Applicant', email: 'ci-public@example.invalid', phone: '9876504323', location: 'CI City' };
+    await post('/api/applications/apply', '', publicPayload, 404);
+    await db.collection(FIRESTORE_COLLECTIONS.jobs).doc(job.id).update({ status: 'PUBLISHED' });
+    const publicApplication = await post('/api/applications/apply', '', publicPayload, 201);
+    assert.ok(publicApplication.data.applicationId && publicApplication.data.candidateId);
+    await post('/api/applications/apply', '', publicPayload, 409);
+    const publicStored = await db.collection(FIRESTORE_COLLECTIONS.applications).doc(publicApplication.data.applicationId).get();
+    assert.equal(publicStored.data()?.candidateId, publicApplication.data.candidateId);
+    assert.equal(publicStored.data()?.jobId, job.id);
+    assert.equal(publicStored.data()?.stage, 'APPLIED');
     const deniedJobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + recovered.data.token } });
     assert.equal(deniedJobDelete.status, 403);
     const jobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + admin } });
