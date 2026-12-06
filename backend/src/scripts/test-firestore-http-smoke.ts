@@ -135,6 +135,19 @@ async function main() {
     assert.equal(storedApplication?.stage, 'SCREENING');
     assert.equal(storedApplication?.status, 'Screening');
     assert.equal((await db.collection(FIRESTORE_COLLECTIONS.candidates).doc(linkedId).get()).data()?.status, 'Screening');
+    const interviewPayload = { applicationId, roundName: 'CI HR Round', scheduledAt: new Date(Date.now() + 86400000).toISOString(), interviewerName: 'CI Interviewer' };
+    await post('/api/interviews', recovered.data.token, interviewPayload, 403);
+    const scheduled = await post('/api/interviews', admin, interviewPayload, 200);
+    const interviewId = scheduled.data.interview.id;
+    assert.ok(interviewId);
+    assert.equal((await db.collection(FIRESTORE_COLLECTIONS.applications).doc(applicationId).get()).data()?.stage, 'INTERVIEW');
+    assert.equal((await db.collection(FIRESTORE_COLLECTIONS.candidates).doc(linkedId).get()).data()?.status, 'INTERVIEW');
+    const interviewRoute = '/api/interviews/' + interviewId + '/status';
+    for (const [bearer, expected] of [[recovered.data.token, 403], [admin, 200]] as const) {
+      const response = await fetch(base + interviewRoute, { method: 'PATCH', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'COMPLETED', feedbackRating: 4 }) });
+      assert.equal(response.status, expected, await response.text());
+    }
+    assert.equal((await db.collection(FIRESTORE_COLLECTIONS.interviews).doc(interviewId).get()).data()?.status, 'COMPLETED');
     const deniedJobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + recovered.data.token } });
     assert.equal(deniedJobDelete.status, 403);
     const jobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + admin } });
