@@ -76,6 +76,11 @@ async function main() {
     await check('/api/auth/me', recovered.data.token, 200);
     await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 401);
     await check('/api/dashboard/recruiter', recovered.data.token, 200);
+    await check('/api/dashboard/stats', recovered.data.token, 403);
+    await check('/api/dashboard/stats', token('SUB_ADMIN'), 403);
+    await check('/api/dashboard/tl?teamLeaderId=other-team', token('SUB_ADMIN'), 403);
+    await check('/api/dashboard/stats', token('ADMIN'), 200);
+    await check('/api/dashboard/admin', token('ADMIN'), 200);
     await check('/api/dashboard/admin', recovered.data.token, 403);
     await check('/api/dashboard/tl', recovered.data.token, 403);
     console.log('Firestore MFA enrollment, recovery and authenticated recruiter dashboard checks passed');
