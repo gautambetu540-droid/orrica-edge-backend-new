@@ -75,6 +75,16 @@ async function main() {
     const recovered = await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 200);
     await check('/api/auth/me', recovered.data.token, 200);
     await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 401);
+    for (const route of ['/api/candidates', '/api/candidates/archived/count', '/api/applications']) {
+      await check(route, recovered.data.token, 200);
+      await check(route, 'invalid-token', 401);
+      await check(route, token('ADMIN'), 200);
+    }
+    await check('/api/jobs', recovered.data.token, 200);
+    await check('/api/jobs', token('ADMIN'), 200);
+    const publicJobs = await fetch(base + '/api/jobs');
+    assert.equal(publicJobs.status, 200);
+    await publicJobs.text();
     await check('/api/dashboard/recruiter', recovered.data.token, 200);
     await check('/api/dashboard/stats', recovered.data.token, 403);
     await check('/api/dashboard/stats', token('SUB_ADMIN'), 403);
