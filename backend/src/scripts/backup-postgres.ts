@@ -33,18 +33,20 @@ export async function createPostgresBackup(outputDir?: string): Promise<{
   const tableCounts: Record<string, number> = {};
   let totalRows = 0;
 
-  for (const spec of PRISMA_TO_FIRESTORE_MAPPINGS) {
-    const delegate = (prisma as any)[spec.prismaModel];
-    if (!delegate || typeof delegate.findMany !== 'function') {
-      throw new Error(`Prisma delegate missing for model: ${spec.prismaModel}`);
+  await prisma.$transaction(async (tx) => {
+    for (const spec of PRISMA_TO_FIRESTORE_MAPPINGS) {
+      const delegate = (tx as any)[spec.prismaModel];
+      if (!delegate || typeof delegate.findMany !== 'function') {
+        throw new Error(`Prisma delegate missing for model: ${spec.prismaModel}`);
+      }
+  
+      const rows = (await delegate.findMany()) as Array<Record<string, any>>;
+      const serialized = rows.map((row) => serializeRecordForFirestore(row, spec));
+      tables[spec.prismaModel] = serialized;
+      tableCounts[spec.prismaModel] = serialized.length;
+      totalRows += serialized.length;
     }
-
-    const rows = (await delegate.findMany()) as Array<Record<string, any>>;
-    const serialized = rows.map((row) => serializeRecordForFirestore(row, spec));
-    tables[spec.prismaModel] = serialized;
-    tableCounts[spec.prismaModel] = serialized.length;
-    totalRows += serialized.length;
-  }
+  }, { isolationLevel: 'RepeatableRead', timeout: 120000 });
 
   const payloadForHash = JSON.stringify({ tableCounts, tables });
   const checksumSha256 = crypto.createHash('sha256').update(payloadForHash).digest('hex');
@@ -61,7 +63,7 @@ export async function createPostgresBackup(outputDir?: string): Promise<{
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupFile = path.join(backupDir, `pg-backup-${stamp}.json`);
-  fs.writeFileSync(backupFile, JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(backupFile, JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
 
   return { backupFile, manifest };
 }
