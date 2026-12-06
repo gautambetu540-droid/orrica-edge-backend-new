@@ -82,6 +82,28 @@ async function main() {
     }
     await check('/api/jobs', recovered.data.token, 200);
     await check('/api/jobs', token('ADMIN'), 200);
+    const admin = token('ADMIN');
+    const candidatePayload = { fullName: 'CI Candidate CRUD', phone: '9876504321', email: 'ci-crud@example.invalid', location: 'CI City' };
+    const created = await post('/api/candidates', admin, candidatePayload, 201);
+    const candidateId = created.data.id;
+    assert.ok(candidateId);
+    const candidateRoute = '/api/candidates/' + encodeURIComponent(candidateId);
+    await check(candidateRoute, admin, 200);
+    await post('/api/candidates', admin, candidatePayload, 409);
+    await check(candidateRoute, token('SUB_ADMIN'), 404);
+    const mutate = async (method: string, bearer: string, expected: number, payload?: object) => {
+      const response = await fetch(base + candidateRoute, { method, headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, ...(payload ? { body: JSON.stringify(payload) } : {}) });
+      const result = await response.text();
+      assert.equal(response.status, expected, method + ' ' + candidateRoute + ': ' + result);
+      return JSON.parse(result);
+    };
+    await mutate('PATCH', admin, 200, { location: 'Updated CI City' });
+    const updated = await fetch(base + candidateRoute, { headers: { Authorization: 'Bearer ' + admin } });
+    assert.equal(updated.status, 200);
+    assert.equal((await updated.json() as any).data.location, 'Updated CI City');
+    await mutate('DELETE', token('SUB_ADMIN'), 404);
+    await mutate('DELETE', admin, 200);
+    await check(candidateRoute, admin, 404);
     const publicJobs = await fetch(base + '/api/jobs');
     assert.equal(publicJobs.status, 200);
     await publicJobs.text();
