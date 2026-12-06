@@ -85,7 +85,7 @@ async function main() {
     const admin = token('ADMIN');
     const candidatePayload = { fullName: 'CI Candidate CRUD', phone: '9876504321', email: 'ci-crud@example.invalid', location: 'CI City' };
     const created = await post('/api/candidates', admin, candidatePayload, 201);
-    const candidateId = created.data.id;
+    const candidateId = created.data.candidate.id;
     assert.ok(candidateId);
     const candidateRoute = '/api/candidates/' + encodeURIComponent(candidateId);
     await check(candidateRoute, admin, 200);
@@ -100,7 +100,7 @@ async function main() {
     await mutate('PATCH', admin, 200, { location: 'Updated CI City' });
     const updated = await fetch(base + candidateRoute, { headers: { Authorization: 'Bearer ' + admin } });
     assert.equal(updated.status, 200);
-    assert.equal((await updated.json() as any).data.location, 'Updated CI City');
+    assert.equal((await updated.json() as any).data.candidate.location, 'Updated CI City');
     await mutate('DELETE', token('SUB_ADMIN'), 404);
     await mutate('DELETE', admin, 200);
     await check(candidateRoute, admin, 404);
