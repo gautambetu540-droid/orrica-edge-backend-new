@@ -863,6 +863,9 @@ export async function updateFirestoreApplicationStageAtomic(params: {
   const candidateId = String(params.application.candidateId);
 
   const updated = await runFirestoreTransaction(async (tx) => {
+    const candidateRef = db.collection(FIRESTORE_COLLECTIONS.candidates).doc(candidateId);
+    const candidateSnapshot = await tx.get(candidateRef);
+    if (!candidateSnapshot.exists) throw new Error('Linked candidate not found');
     const nextApplication = await updateFirestoreModelDoc<Record<string, any>>(
       'application',
       appId,
@@ -880,16 +883,7 @@ export async function updateFirestoreApplicationStageAtomic(params: {
       }
     );
 
-    await updateFirestoreModelDoc(
-      'candidate',
-      candidateId,
-      { status: params.stageString },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['email', 'phone', 'candidateCode'],
-      }
-    );
+    tx.update(candidateRef, { status: params.stageString, updatedAt: new Date().toISOString() });
 
     await createFirestoreModelDoc(
       'candidateTimeline',
