@@ -39,41 +39,7 @@ export const getDashboardStats = async (req: Request, res: Response, next: NextF
     else if (range === '3m') dateFilter = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
 
     if (shouldReadFromFirestore('dashboard')) {
-      const stats = await getFirestoreGeneralDashboardStats(dateFilter);
-      const totalForRate = Math.max(stats.totalApplications, 1);
-      const interviewConversion = Math.round((stats.interviewApplications / totalForRate) * 100);
-      const joiningConversion = Math.round((stats.joinedCount / totalForRate) * 100);
-      const screeningRatio = Math.round((stats.screenedApplications / totalForRate) * 100);
-
-      sendSuccess(res, {
-        metrics: {
-          totalCandidates: stats.totalCandidates,
-          archivedCandidates: stats.archivedCandidates,
-          candidateArchiveCount: stats.archivedCandidates,
-          activeCandidates: stats.activeCandidates,
-          newCandidates: stats.newCandidates,
-          rejectedCandidates: stats.rejectedCandidates,
-          activeJobs: stats.activeJobs,
-          closedJobs: stats.closedJobs,
-          totalApplications: stats.totalApplications,
-          shortlistedCount: stats.shortlistedCount,
-          selectedCount: stats.selectedCount,
-          joinedCount: stats.joinedCount,
-          interviewsCount: stats.interviewsCount,
-          pendingAssessments: stats.pendingAssessments,
-          pendingOnboarding: stats.pendingOnboarding,
-          totalClients: stats.totalClients,
-          pendingInquiries: stats.pendingInquiries,
-          pendingPayoutsAmount: 0,
-          totalPayoutClaims: 0,
-          interviewConversionRate: interviewConversion + '%',
-          joiningConversionRate: joiningConversion + '%',
-          screeningRatio: screeningRatio + '%',
-          candidateGeography: stats.locationRows,
-          noticePeriodDistribution: stats.noticeRows,
-        },
-        recentApplications: stats.recentApplications,
-      });
+      sendSuccess(res, await getFirestoreGeneralDashboardStats(String(range)));
       return;
     }
 
@@ -186,79 +152,7 @@ export const getAdminDashboard = async (req: Request, res: Response, next: NextF
     const subAdminUserId = req.user?.userId || '';
 
     if (shouldReadFromFirestore('dashboard')) {
-      const data = await getFirestoreAdminDashboardData({ isSubAdmin, subAdminUserId });
-      const recentApplications = data.recentApplicationsRaw.map((app: any) => ({
-        ...app,
-        candidate: app.candidate
-          ? {
-              ...app.candidate,
-              email: isSubAdmin ? maskEmail(app.candidate.email) : app.candidate.email,
-              phone: isSubAdmin ? maskPhone(app.candidate.phone) : app.candidate.phone,
-            }
-          : null,
-      }));
-      const totalForRate = Math.max(data.totalApplications, 1);
-      const interviewConversion = Math.round((data.interviewCount / totalForRate) * 100);
-      const joiningConversion = Math.round((data.joinedCount / totalForRate) * 100);
-      const screeningRatio = Math.round(((data.totalApplications - data.pendingTLReviews) / totalForRate) * 100);
-      const interviewToOfferRatio = Math.round((data.selectedCount / Math.max(data.interviewCount, 1)) * 100);
-      const joiningRatio = Math.round((data.joinedCount / Math.max(data.selectedCount, 1)) * 100);
-
-      sendSuccess(res, {
-        metrics: {
-          totalCandidates: data.totalCandidates,
-          candidateTalentPool: data.totalCandidates,
-          archivedCandidates: data.archivedCandidates,
-          candidateArchiveCount: data.archivedCandidates,
-          activeCandidates: data.activeCandidates,
-          newCandidates: data.newCandidates,
-          activeJobs: data.activeJobs,
-          activeMandates: data.activeJobs,
-          closedJobs: data.closedJobs,
-          totalApplications: data.totalApplications,
-          pendingTLReviews: data.pendingTLReviews,
-          shortlistedCount: data.shortlistedCount,
-          interviewCount: data.interviewCount,
-          selectedCount: data.selectedCount,
-          offersInPlay: data.selectedCount,
-          joinedCount: data.joinedCount,
-          confirmedPlacements: data.joinedCount,
-          rejectedCount: data.rejectedCount,
-          activeRecruiters: data.activeRecruiters,
-          recruitersCount: data.activeRecruiters,
-          activeTeamLeaders: data.activeTeamLeaders,
-          teamLeadersCount: data.activeTeamLeaders,
-          todayInterviewsCount: data.todayInterviewsCount,
-          interviewsToday: data.todayInterviewsCount,
-          totalInterviews: data.totalInterviews,
-          interviewConversionRate: `${interviewConversion}%`,
-          joiningConversionRate: `${joiningConversion}%`,
-          screeningRatio: `${screeningRatio}%`,
-          screeningPercentage: `${screeningRatio}%`,
-          interviewToOfferRatio: `${interviewToOfferRatio}%`,
-          interviewOfferRate: `${interviewToOfferRatio}%`,
-          joiningRatio: `${joiningRatio}%`,
-        },
-        pipelineBreakdown: {
-          totalApplications: data.totalApplications,
-          pendingReview: data.pendingTLReviews,
-          shortlisted: data.shortlistedCount,
-          interview: data.interviewCount,
-          selected: data.selectedCount,
-          joined: data.joinedCount,
-          rejected: data.rejectedCount,
-        },
-        candidateGeography: data.locationRows.map((r) => ({
-          location: r.location || 'Not specified',
-          count: r.count ?? 0,
-        })),
-        noticePeriodDistribution: data.noticeRows.map((r) => ({
-          noticePeriodDays: r.noticePeriodDays,
-          count: r.count ?? 0,
-        })),
-        recentApplications,
-        subAdminInfo: data.subAdminInfo,
-      });
+      sendSuccess(res, await getFirestoreAdminDashboardData({ userId: subAdminUserId, role: req.user!.role }));
       return;
     }
 
@@ -479,35 +373,7 @@ export const getTLDashboard = async (req: Request, res: Response, next: NextFunc
     const tlId = user.role === 'TEAM_LEADER' ? user.userId : (req.query.teamLeaderId ? String(req.query.teamLeaderId) : user.userId);
 
     if (shouldReadFromFirestore('dashboard')) {
-      const data = await getFirestoreTLDashboardData(tlId);
-      sendSuccess(res, {
-        metrics: {
-          teamMembersCount: data.podRecruiters.length,
-          podCandidatesCount: data.podCandidatesCount,
-          podApplicationsCount: data.podApplicationsCount,
-          pendingApprovalsCount: data.pendingApprovalsCount,
-          approvedCount: data.approvedCount,
-          sentBackCount: data.sentBackCount,
-          rejectedCount: data.rejectedCount,
-          shortlistedCount: data.shortlistedCount,
-          interviewCount: data.interviewCount,
-          selectedCount: data.selectedCount,
-          joinedCount: data.joinedCount,
-          todayInterviewsCount: data.todayInterviewsCount,
-          assignedJobsCount: data.assignedJobsCount,
-        },
-        teamMembers: data.podRecruiters,
-        recentPendingApprovals: data.recentPendingApprovals,
-        pipelineBreakdown: {
-          total: data.podApplicationsCount,
-          pendingApprovals: data.pendingApprovalsCount,
-          shortlisted: data.shortlistedCount,
-          interview: data.interviewCount,
-          selected: data.selectedCount,
-          joined: data.joinedCount,
-          rejected: data.rejectedCount,
-        },
-      });
+      sendSuccess(res, await getFirestoreTLDashboardData(tlId));
       return;
     }
 
@@ -719,34 +585,7 @@ export const getRecruiterDashboard = async (req: Request, res: Response, next: N
     const recruiterId = user.userId;
 
     if (shouldReadFromFirestore('dashboard')) {
-      const data = await getFirestoreRecruiterDashboardData(recruiterId);
-      sendSuccess(res, {
-        metrics: {
-          myCandidatesCount: data.myCandidatesCount,
-          myApplicationsCount: data.myApplicationsCount,
-          pendingApprovalsCount: data.pendingApprovalsCount,
-          shortlistedCount: data.shortlistedCount,
-          interviewCount: data.interviewCount,
-          selectedCount: data.selectedCount,
-          joinedCount: data.joinedCount,
-          rejectedCount: data.rejectedCount,
-          assignedJobsCount: data.assignedJobsCount,
-          todayInterviewsCount: data.todayInterviews.length,
-        },
-        assignedJobs: data.assignedJobs,
-        todayInterviews: data.todayInterviews,
-        recentApplications: data.recentApplications,
-        recentActivities: data.recentActivities,
-        pipelineBreakdown: {
-          total: data.myApplicationsCount,
-          pendingApprovals: data.pendingApprovalsCount,
-          shortlisted: data.shortlistedCount,
-          interview: data.interviewCount,
-          selected: data.selectedCount,
-          joined: data.joinedCount,
-          rejected: data.rejectedCount,
-        },
-      });
+      sendSuccess(res, await getFirestoreRecruiterDashboardData(recruiterId));
       return;
     }
 
