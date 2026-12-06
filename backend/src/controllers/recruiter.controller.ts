@@ -1,3 +1,5 @@
+import { requireFirestoreDb as assignmentFirestoreDb } from '../config/firebase';
+import { listAssignedFirestoreJobIds } from '../repositories/firestoreRecruiterJobRepository';
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -330,6 +332,29 @@ export const getRecruiterJobs = async (
 
     if (!recruiter) {
       sendError(res, 'Recruiter not found', 404);
+      return;
+    }
+
+    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_RECRUITER_JOBS_ENABLED === 'true' &&
+        /^(localhost|127\.0\.0\.1):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || '') &&
+        (process.env.FIREBASE_PROJECT_ID || '').startsWith('demo-')) {
+      const db = assignmentFirestoreDb();
+      const ids = await listAssignedFirestoreJobIds(recruiter.id, db);
+      const rows: Array<Record<string, any>> = [];
+      for (let i = 0; i < ids.length; i += 100) {
+        const docs = await db.getAll(...ids.slice(i, i + 100).map(id => db.collection('jobs').doc(id)));
+        for (const doc of docs) {
+          const row = doc.data();
+          if (!row || row.id !== doc.id) throw new Error('Assignment references missing or invalid job');
+          rows.push(row);
+        }
+      }
+      rows.sort((a,b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      const jobs = rows.map(row => ({
+        id: row.id, jobCode: row.jobCode, title: row.title, slug: row.slug,
+        location: row.location, status: row.status, publishedAt: row.publishedAt ?? null,
+      }));
+      sendSuccess(res, { recruiterId: recruiter.recruiterId, jobs, jobIds: jobs.map(job => job.id) });
       return;
     }
 
