@@ -188,6 +188,11 @@ async function main() {
     assert.deepEqual(subPortal.payouts, []);
     assert.deepEqual(subPortal.invoices, []);
     await check('/api/admin/portal-data', recovered.data.token, 403);
+    // Audit remaining operational read routes with PostgreSQL deliberately unreachable.
+    for (const route of ['/api/clients', '/api/blogs/admin', '/api/inquiries', '/api/notifications', '/api/email-templates', '/api/email-templates/logs', '/api/universal-forms', '/api/search?q=CI', '/api/team-leader/pending', '/api/team-leader/team-members', '/api/admin/team-calling/summary', '/api/admin/audit-logs', '/api/admin/employees', '/api/recruiters', '/api/walk-in/sessions', '/api/walk-in/locations']) {
+      await check(route, admin, 200);
+      await check(route, 'invalid-token', 401);
+    }
     console.log('Firestore MFA enrollment, recovery and authenticated recruiter dashboard checks passed');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
