@@ -39,6 +39,10 @@ export const getDashboardStats = async (req: Request, res: Response, next: NextF
     else if (range === '3m') dateFilter = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
 
     if (shouldReadFromFirestore('dashboard')) {
+      if (!['SUPER_ADMIN', 'ADMIN'].includes(req.user!.role)) {
+        res.status(403).json({ success: false, message: 'Use your role-specific dashboard.' });
+        return;
+      }
       sendSuccess(res, await getFirestoreGeneralDashboardStats(String(range)));
       return;
     }
@@ -373,6 +377,10 @@ export const getTLDashboard = async (req: Request, res: Response, next: NextFunc
     const tlId = user.role === 'TEAM_LEADER' ? user.userId : (req.query.teamLeaderId ? String(req.query.teamLeaderId) : user.userId);
 
     if (shouldReadFromFirestore('dashboard')) {
+      if (user.role === 'SUB_ADMIN' && tlId !== user.userId) {
+        res.status(403).json({ success: false, message: 'Cross-team dashboard access is restricted.' });
+        return;
+      }
       sendSuccess(res, await getFirestoreTLDashboardData(tlId));
       return;
     }
