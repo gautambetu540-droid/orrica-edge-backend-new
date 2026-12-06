@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import jwt from 'jsonwebtoken';
 async function main() {
   assert.equal(process.env.NODE_ENV, 'test');
   assert.match(process.env.FIRESTORE_EMULATOR_HOST || '', /^(127\.0\.0\.1|localhost):\d+$/);
@@ -24,7 +25,20 @@ async function main() {
       assert.equal(response.status, 401, route);
       await response.text();
     }
-    console.log('Firestore HTTP health and unauthenticated dashboard checks passed');
+    const secret = process.env.JWT_ACCESS_SECRET!;
+    assert.ok(secret);
+    const token = (role: string, extra: Record<string, string> = {}) => jwt.sign({ userId: 'ci-smoke-user', email: 'ci@example.invalid', role, ...extra }, secret, { expiresIn: '5m' });
+    const check = async (route: string, bearer: string, status: number) => {
+      const response = await fetch(base + route, { headers: { Authorization: 'Bearer ' + bearer } });
+      assert.equal(response.status, status, route);
+      await response.text();
+    };
+    await check('/api/dashboard/admin', 'invalid-token', 401);
+    await check('/api/dashboard/admin', token('RECRUITER'), 403);
+    await check('/api/dashboard/tl', token('RECRUITER'), 403);
+    await check('/api/dashboard/admin', token('ADMIN', { mfaState: 'CHALLENGE_REQUIRED' }), 403);
+    await check('/api/dashboard/admin', token('ADMIN', { mfaState: 'SETUP_REQUIRED' }), 403);
+    console.log('Firestore HTTP health, role denial and MFA token gate checks passed');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
   }
