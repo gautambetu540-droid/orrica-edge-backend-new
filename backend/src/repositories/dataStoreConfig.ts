@@ -66,7 +66,9 @@ const VALID_DOMAINS: ReadonlySet<string> = new Set([
  */
 export const getDataStoreStatus = (): DataStoreStatus => {
   const rawMode = (process.env.DATA_STORE_MODE || 'postgres').trim().toLowerCase();
-  const mode: DataStoreMode = VALID_MODES.has(rawMode) ? (rawMode as DataStoreMode) : 'postgres';
+  if (!VALID_MODES.has(rawMode)) throw new Error('Invalid DATA_STORE_MODE');
+  if (rawMode === 'dual') throw new Error('Dual mode is not supported until synchronized writes are implemented');
+  const mode: DataStoreMode = rawMode as DataStoreMode;
 
   const rawDomains = (process.env.FIRESTORE_READ_DOMAINS || '')
     .split(',')
@@ -77,7 +79,7 @@ export const getDataStoreStatus = (): DataStoreStatus => {
     mode,
     primaryReadStore: mode === 'firestore' ? 'firestore' : 'postgres',
     firestoreReadDomains: rawDomains,
-    dualWriteEnabled: mode === 'dual' || mode === 'firestore',
+    dualWriteEnabled: false,
   };
 };
 
