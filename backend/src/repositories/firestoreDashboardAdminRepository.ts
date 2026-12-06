@@ -208,7 +208,7 @@ export async function getFirestoreAdminDashboardData(user: {
       listCollectionCached<Record<string, any>>(FIRESTORE_COLLECTIONS.jobs, 30, db),
       listCollectionCached<Record<string, any>>(FIRESTORE_COLLECTIONS.applications, 15, db),
       listCollectionCached<Record<string, any>>(FIRESTORE_COLLECTIONS.users, 30, db),
-      db.collection(FIRESTORE_COLLECTIONS.interviews).select('scheduledAt').get(),
+      db.collection(FIRESTORE_COLLECTIONS.interviews).select('applicationId', 'scheduledAt').get(),
     ]);
 
   const userMap = new Map(allUsers.map((u) => [String(u.id), u]));
@@ -218,12 +218,14 @@ export async function getFirestoreAdminDashboardData(user: {
 
   let activeCands = activeCandsRaw;
   let archivedCands = archivedCandsRaw;
+  let visibleApps = allApps;
   let subAdminInfo: any = null;
   let assignedRecruitersCount = 0;
 
   if (isSubAdmin) {
     const scope = await getSubAdminAssignedScope(user.userId);
-    const scopeSet = new Set(scope.allIdentifierStrings);
+    const scopeSet = new Set(scope.allIdentifierStrings.filter(Boolean));
+    visibleApps = allApps.filter(a => scopeSet.has(String(a.recruiterId || '')) || scopeSet.has(String(a.teamLeaderId || '')));
     const matchesSubAdmin = (c: Record<string, any>) => {
       const assigned = Array.isArray(c.assignedRecruiterIds)
         ? c.assignedRecruiterIds.map(String)
@@ -248,7 +250,7 @@ export async function getFirestoreAdminDashboardData(user: {
       .sort((a, b) => String(a.fullName || '').localeCompare(String(b.fullName || '')));
 
     const sourcedCount = new Map<string, number>();
-    activeCandsRaw.forEach((c) => {
+    activeCands.forEach((c) => {
       if (c.sourcingRecruiterId) {
         const sid = String(c.sourcingRecruiterId);
         sourcedCount.set(sid, (sourcedCount.get(sid) || 0) + 1);
@@ -286,15 +288,15 @@ export async function getFirestoreAdminDashboardData(user: {
     (j) => j.status === 'CLOSED' || j.status === 'ARCHIVED'
   ).length;
 
-  const totalApplications = allApps.length;
-  const pendingTLReviews = allApps.filter(
+  const totalApplications = visibleApps.length;
+  const pendingTLReviews = visibleApps.filter(
     (a) => a.reviewStatus === 'PENDING_TL_REVIEW'
   ).length;
-  const shortlistedCount = allApps.filter((a) => a.stage === 'SHORTLISTED').length;
-  const interviewCount = allApps.filter((a) => a.stage === 'INTERVIEW').length;
-  const selectedCount = allApps.filter((a) => a.stage === 'SELECTED').length;
-  const joinedCount = allApps.filter((a) => a.stage === 'JOINED').length;
-  const rejectedCount = allApps.filter((a) => a.stage === 'REJECTED').length;
+  const shortlistedCount = visibleApps.filter((a) => a.stage === 'SHORTLISTED').length;
+  const interviewCount = visibleApps.filter((a) => a.stage === 'INTERVIEW').length;
+  const selectedCount = visibleApps.filter((a) => a.stage === 'SELECTED').length;
+  const joinedCount = visibleApps.filter((a) => a.stage === 'JOINED').length;
+  const rejectedCount = visibleApps.filter((a) => a.stage === 'REJECTED').length;
 
   const activeRecruiters = isSubAdmin
     ? assignedRecruitersCount
@@ -307,13 +309,15 @@ export async function getFirestoreAdminDashboardData(user: {
     ? 0
     : allUsers.filter((u) => u.role === 'TEAM_LEADER' && u.isActive !== false).length;
 
-  const totalInterviews = intSnap.size;
-  const todayInterviewsCount = intSnap.docs.filter((d) => {
+  const visibleAppIds = new Set(visibleApps.map(a => String(a.id)));
+  const visibleInterviews = intSnap.docs.filter(d => !isSubAdmin || visibleAppIds.has(String(d.data().applicationId || '')));
+  const totalInterviews = visibleInterviews.length;
+  const todayInterviewsCount = visibleInterviews.filter((d) => {
     const sd = toDateOrNull(d.data().scheduledAt);
     return Boolean(sd && sd >= todayStart && sd <= todayEnd);
   }).length;
 
-  const recentApplications = [...allApps]
+  const recentApplications = [...visibleApps]
     .sort((a, b) => {
       const tb = toDateOrNull(b.appliedDate)?.getTime() ?? 0;
       const ta = toDateOrNull(a.appliedDate)?.getTime() ?? 0;
