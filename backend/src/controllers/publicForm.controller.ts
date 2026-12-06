@@ -252,7 +252,7 @@ export const submitPublicContactInquiry = async (
         subject: data.subject || null,
         message: data.message,
         source: data.source || null,
-        emailStatus: 'PENDING',
+        emailStatus: 'PENDING' as const,
       };
       inquiryRecord = useFirestore
         ? await createFirestoreContactInquiryRecord(payload)
@@ -410,7 +410,7 @@ export const submitPublicEmployerRequirement = async (
         targetExperience: data.targetExperience || null,
         additionalDetails: data.additionalDetails || null,
         source: data.source || null,
-        emailStatus: 'PENDING',
+        emailStatus: 'PENDING' as const,
       };
       requirementRecord = useFirestore
         ? await createFirestoreEmployerRequirementRecord(payload)
