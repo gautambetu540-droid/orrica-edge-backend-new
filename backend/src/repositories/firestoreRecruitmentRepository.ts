@@ -383,7 +383,6 @@ export async function submitFirestoreJobApplication(params: {
   const normalizedEmail = String(params.data.email || '').trim().toLowerCase();
 
   // Check if candidate already exists outside transaction for sequence optimization
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 1');
   const preExisting = await findByUniqueField<Record<string, any>>(
     'candidate',
     'email',
@@ -401,18 +400,14 @@ export async function submitFirestoreJobApplication(params: {
     }
   }
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 2');
   const generatedCandidateCode = preExisting?.candidateCode
     ? String(preExisting.candidateCode)
     : await generateCandidateCode();
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 3');
   const generatedApplicationCode = await generateApplicationCode();
 
   const nowIso = new Date().toISOString();
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 4');
   const result = await runFirestoreTransaction(async (tx) => {
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 5');
     const currentJob = await tx.get(db.collection(FIRESTORE_COLLECTIONS.jobs).doc(String(params.job.id)));
     if (!currentJob.exists || currentJob.data()?.status !== 'PUBLISHED') {
       throw new FirestoreHttpError(404, 'Target job opening is unavailable or closed.');
@@ -496,7 +491,6 @@ export async function submitFirestoreJobApplication(params: {
       }
     }
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 6');
     let savedCandidate: Record<string, any>;
     if (existingCandidate) {
       savedCandidate = await updateFirestoreModelDoc(
@@ -532,7 +526,6 @@ export async function submitFirestoreJobApplication(params: {
       );
     }
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 7');
     const appId = randomUUID();
     const savedApp = await createFirestoreModelDoc(
       'application',
@@ -565,7 +558,6 @@ export async function submitFirestoreJobApplication(params: {
       { db, tx }
     );
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 8');
     await createFirestoreModelDoc(
       'candidateTimeline',
       {
@@ -579,11 +571,9 @@ export async function submitFirestoreJobApplication(params: {
       { db, tx }
     );
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 9');
     return { candidate: savedCandidate, application: savedApp };
   }, db);
 
-  if (process.env.NODE_ENV === 'test') console.log('[PUBLIC APPLY TRACE] step 10');
   invalidateFirestoreCache(FIRESTORE_COLLECTIONS.candidates);
   invalidateFirestoreCache(FIRESTORE_COLLECTIONS.applications);
   return result;
