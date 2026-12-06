@@ -117,6 +117,24 @@ async function main() {
     assert.equal(jobPatch.status, 200, await jobPatch.text());
     const storedJob = await requireFirestoreDb().collection(FIRESTORE_COLLECTIONS.jobs).doc(job.id).get();
     assert.equal(storedJob.data()?.vacancies, 5);
+    const linked = await post('/api/candidates', admin, { ...candidatePayload, phone: '9876504322', email: 'ci-linked@example.invalid' }, 201);
+    const linkedId = linked.data.candidate.id;
+    const applicationId = '12345678-1234-4234-8234-123456789abd';
+    const db = requireFirestoreDb();
+    await db.collection(FIRESTORE_COLLECTIONS.applications).doc(applicationId).set({ id: applicationId, applicationCode: 'CI-APP-STAGE', candidateId: linkedId, jobId: job.id, status: 'Submitted', stage: 'APPLIED', timeline: [], internalNotes: [], recruiterId: null });
+    const stageRoute = '/api/applications/' + applicationId + '/stage';
+    const stagePatch = async (bearer: string, stage: string, expected: number) => {
+      const response = await fetch(base + stageRoute, { method: 'PATCH', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, body: JSON.stringify({ stage, note: 'CI stage verification' }) });
+      const result = await response.text();
+      assert.equal(response.status, expected, stageRoute + ': ' + result);
+    };
+    await stagePatch(admin, 'INVALID_STAGE', 400);
+    await stagePatch(recovered.data.token, 'Screening', 403);
+    await stagePatch(admin, 'Screening', 200);
+    const storedApplication = (await db.collection(FIRESTORE_COLLECTIONS.applications).doc(applicationId).get()).data();
+    assert.equal(storedApplication?.stage, 'SCREENING');
+    assert.equal(storedApplication?.status, 'Screening');
+    assert.equal((await db.collection(FIRESTORE_COLLECTIONS.candidates).doc(linkedId).get()).data()?.status, 'Screening');
     const deniedJobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + recovered.data.token } });
     assert.equal(deniedJobDelete.status, 403);
     const jobDelete = await fetch(base + jobRoute, { method: 'DELETE', headers: { Authorization: 'Bearer ' + admin } });
