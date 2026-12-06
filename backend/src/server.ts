@@ -332,11 +332,15 @@ const startServer = async () => {
     if (!firestoreOnly) {
       await ensureDatabaseSchema();
     } else {
+      const probe = await verifyFirebaseConnection(5000);
+      if (!probe.ok) throw new Error('Firestore startup readiness check failed');
       console.log('[STARTUP] DATA_STORE_MODE=firestore active; skipping PostgreSQL DDL bootstrap.');
     }
 
-    await repairLegacyClientNames();
-    await ensureDefaultUniversalForm();
+    if (!firestoreOnly) {
+      await repairLegacyClientNames();
+      await ensureDefaultUniversalForm();
+    }
     validateEmailConfig();
 
     if (firebaseApp) {
@@ -351,6 +355,10 @@ const startServer = async () => {
     }
   } catch (err) {
     console.error('[STARTUP] Initialization warning:', err);
+    if (isFirestoreRuntime()) {
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (process.env.NODE_ENV !== 'test') {
