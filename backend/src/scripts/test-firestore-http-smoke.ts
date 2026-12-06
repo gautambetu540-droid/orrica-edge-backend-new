@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { generate } from 'otplib';
 async function main() {
   assert.equal(process.env.NODE_ENV, 'test');
   assert.match(process.env.FIRESTORE_EMULATOR_HOST || '', /^(127\.0\.0\.1|localhost):\d+$/);
@@ -60,7 +61,21 @@ async function main() {
     const challenge = await login('ci-login-challenge', password, 200);
     assert.equal(challenge.data.requiresMfa, true);
     await check('/api/auth/me', challenge.data.token, 403);
-    console.log('Firestore login, inactive account, wrong password and MFA pending token checks passed');
+    const post = async (route: string, bearer: string, payload: object, status: number) => {
+      const response = await fetch(base + route, { method: 'POST', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      assert.equal(response.status, status, route);
+      return await response.json() as any;
+    };
+    const enrollment = await post('/api/auth/mfa/setup', setup.data.token, {}, 200);
+    const code = await generate({ secret: enrollment.data.secret });
+    const verified = await post('/api/auth/mfa/verify-setup', setup.data.token, { code }, 200);
+    assert.equal(verified.data.backupCodes.length, 10);
+    await check('/api/auth/me', verified.data.token, 200);
+    const pending = await login('ci-login-setup', password, 200);
+    const recovered = await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 200);
+    await check('/api/auth/me', recovered.data.token, 200);
+    await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 401);
+    console.log('Firestore MFA enrollment, recovery and sequential recovery-code reuse checks passed');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
   }
