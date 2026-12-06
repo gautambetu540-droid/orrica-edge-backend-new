@@ -993,6 +993,10 @@ export async function scheduleFirestoreInterviewAtomic(params: {
   const interviewId = randomUUID();
 
   const created = await runFirestoreTransaction(async (tx) => {
+    const appRef = db.collection(FIRESTORE_COLLECTIONS.applications).doc(String(params.application.id));
+    const candidateRef = db.collection(FIRESTORE_COLLECTIONS.candidates).doc(String(params.application.candidateId));
+    const [appSnapshot, candidateSnapshot] = await tx.getAll(appRef, candidateRef);
+    if (!appSnapshot.exists || !candidateSnapshot.exists) throw new Error('Linked application or candidate not found');
     const doc = await createFirestoreModelDoc<Record<string, any>>(
       'interview',
       {
@@ -1007,27 +1011,9 @@ export async function scheduleFirestoreInterviewAtomic(params: {
       { db, tx }
     );
 
-    await updateFirestoreModelDoc(
-      'application',
-      String(params.application.id),
-      { stage: 'INTERVIEW', recruiterId: params.effectiveRecruiterId },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['applicationCode', 'jobId_candidateId'],
-      }
-    );
-
-    await updateFirestoreModelDoc(
-      'candidate',
-      String(params.application.candidateId),
-      { status: 'INTERVIEW' },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['email', 'phone', 'candidateCode'],
-      }
-    );
+    const updatedAt = new Date().toISOString();
+    tx.update(appRef, { stage: 'INTERVIEW', recruiterId: params.effectiveRecruiterId, updatedAt });
+    tx.update(candidateRef, { status: 'INTERVIEW', updatedAt });
 
     await createFirestoreModelDoc(
       'candidateActivity',
