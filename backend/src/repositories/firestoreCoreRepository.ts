@@ -233,7 +233,8 @@ export async function allocateFirestoreSequenceBatch(
   seedMaxSeqFn: (db: Firestore) => Promise<number>,
   db: Firestore = requireFirestoreDb()
 ): Promise<number[]> {
-  if (count <= 0) return [];
+  if (!Number.isSafeInteger(count) || count < 0 || count > 10000) throw new FirestoreHttpError(400, 'Invalid sequence batch size');
+  if (count === 0) return [];
   const safeKey = assertValidDocId(counterKey, 'counterKey');
   const counterRef = db.collection(FIRESTORE_COLLECTIONS.counters).doc(safeKey);
 
@@ -246,15 +247,16 @@ export async function allocateFirestoreSequenceBatch(
     let currentSeq = 0;
     if (snap.exists) {
       const raw = snap.data()?.currentSeq;
-      if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-        currentSeq = Math.floor(raw);
-      }
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) throw new Error('Invalid persisted sequence counter');
+      currentSeq = raw;
     } else {
-      currentSeq = Math.max(0, Math.floor(initialSeed));
+      if (!Number.isSafeInteger(initialSeed) || initialSeed < 0) throw new Error('Invalid sequence seed');
+      currentSeq = initialSeed;
     }
 
     const nextStart = currentSeq + 1;
     const nextEnd = currentSeq + count;
+    if (!Number.isSafeInteger(nextEnd)) throw new Error('Sequence exhausted');
     tx.set(
       counterRef,
       {
@@ -376,7 +378,7 @@ export async function updateFirestoreModelDoc<T extends Record<string, any> = Re
     if (options?.expectedUpdatedAt) {
       const expectedTime = toDateOrNull(options.expectedUpdatedAt)?.getTime() ?? NaN;
       const currentTime = toDateOrNull(previous.updatedAt)?.getTime() ?? NaN;
-      if (Number.isFinite(expectedTime) && Number.isFinite(currentTime) && Math.abs(currentTime - expectedTime) > 1500) {
+      if (!Number.isFinite(expectedTime) || !Number.isFinite(currentTime) || currentTime !== expectedTime) {
         throw new FirestoreHttpError(
           409,
           'Record was modified by another user. Please refresh and try again.',
