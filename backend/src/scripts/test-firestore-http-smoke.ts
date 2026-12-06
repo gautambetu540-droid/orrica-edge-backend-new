@@ -6,7 +6,7 @@ async function main() {
   assert.match(process.env.FIREBASE_PROJECT_ID || '', /^demo-/);
   assert.equal(process.env.DATA_STORE_MODE, 'firestore');
   assert.ok(!process.env.FIREBASE_SERVICE_ACCOUNT);
-  const { default: app } = await import('../server');
+  const { default: app } = await import('../server.js');
   const server = app.listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
@@ -26,7 +26,7 @@ async function main() {
     }
     console.log('Firestore HTTP health and unauthenticated dashboard checks passed');
   } finally {
-    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
   }
 }
 main().then(() => process.exit(process.exitCode || 0)).catch(err => { console.error(err); process.exit(1); });
