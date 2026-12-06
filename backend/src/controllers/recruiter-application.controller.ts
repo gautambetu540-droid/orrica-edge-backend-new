@@ -7,6 +7,16 @@ import { config } from '../config';
 import { sendSuccess, sendError } from '../utils/response';
 import { logAudit } from '../services/audit.service';
 import { dispatchEmail } from '../services/email.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreUserByEmail } from '../repositories/firestoreAuthRepository';
+import {
+  approveFirestoreRecruiterApplicationAtomic,
+  createFirestoreRecruiterApplication,
+  findFirestoreRecruiterApplicationById,
+  findLatestFirestoreRecruiterAppByEmail,
+  listFirestoreRecruiterApplications,
+  updateFirestoreRecruiterApplication,
+} from '../repositories/firestoreOperationsRepository';
 
 const recruiterApplicationSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
@@ -61,11 +71,15 @@ export const submitRecruiterApplication = async (
     const data = recruiterApplicationSchema.parse(req.body);
     const email = data.email.trim().toLowerCase();
 
+    const useFirestore = shouldReadFromFirestore('recruiters');
+
     // Check if an application already exists for this email
-    const existing = await prisma.recruiterApplication.findFirst({
-      where: { email },
-      orderBy: { createdAt: 'desc' },
-    });
+    const existing: any = useFirestore
+      ? await findLatestFirestoreRecruiterAppByEmail(email)
+      : await prisma.recruiterApplication.findFirst({
+          where: { email },
+          orderBy: { createdAt: 'desc' },
+        });
 
     if (existing && (existing.status === 'NEW' || existing.status === 'REVIEWING')) {
       sendError(
@@ -76,22 +90,26 @@ export const submitRecruiterApplication = async (
       return;
     }
 
-    const application = await prisma.recruiterApplication.create({
-      data: {
-        fullName: data.fullName.trim(),
-        email,
-        phone: data.phone.trim(),
-        location: data.location.trim(),
-        experienceYears: data.experienceYears,
-        primaryDomain: data.primaryDomain?.trim() || null,
-        currentCompany: data.currentCompany?.trim() || null,
-        linkedinUrl: data.linkedinUrl?.trim() || null,
-        message: data.message?.trim() || null,
-        resumeUrl: data.resumeUrl?.trim() || null,
-        resumeFileName: data.resumeFileName?.trim() || null,
-        status: 'NEW',
-      },
-    });
+    const appPayload = {
+      fullName: data.fullName.trim(),
+      email,
+      phone: data.phone.trim(),
+      location: data.location.trim(),
+      experienceYears: data.experienceYears,
+      primaryDomain: data.primaryDomain?.trim() || null,
+      currentCompany: data.currentCompany?.trim() || null,
+      linkedinUrl: data.linkedinUrl?.trim() || null,
+      message: data.message?.trim() || null,
+      resumeUrl: data.resumeUrl?.trim() || null,
+      resumeFileName: data.resumeFileName?.trim() || null,
+      status: 'NEW',
+    };
+
+    const application = useFirestore
+      ? await createFirestoreRecruiterApplication(appPayload)
+      : await prisma.recruiterApplication.create({
+          data: appPayload as any,
+        });
 
     sendSuccess(
       res,
@@ -118,6 +136,27 @@ export const getRecruiterApplications = async (
 
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
+
+    if (shouldReadFromFirestore('recruiters')) {
+      const { applications, counts, total } = await listFirestoreRecruiterApplications({
+        status: status ? String(status) : undefined,
+        search: search ? String(search) : undefined,
+        pageNum,
+        limitNum,
+      });
+      sendSuccess(res, {
+        applications,
+        counts,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum) || 1,
+        },
+      });
+      return;
+    }
+
     const skip = (pageNum - 1) * limitNum;
 
     const andFilters: any[] = [];
@@ -200,9 +239,12 @@ export const getRecruiterApplicationById = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
-    const application = await prisma.recruiterApplication.findUnique({
-      where: { id },
-    });
+    const useFirestore = shouldReadFromFirestore('recruiters');
+    const application: any = useFirestore
+      ? await findFirestoreRecruiterApplicationById(id)
+      : await prisma.recruiterApplication.findUnique({
+          where: { id },
+        });
 
     if (!application) {
       sendError(res, 'Recruiter application not found', 404);
@@ -210,16 +252,18 @@ export const getRecruiterApplicationById = async (
     }
 
     // Check if user account is already linked/created
-    const existingUser = await prisma.user.findUnique({
-      where: { email: application.email },
-      select: {
-        id: true,
-        recruiterId: true,
-        role: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
+    const existingUser = useFirestore
+      ? await findFirestoreUserByEmail(application.email)
+      : await prisma.user.findUnique({
+          where: { email: application.email },
+          select: {
+            id: true,
+            recruiterId: true,
+            role: true,
+            isActive: true,
+            createdAt: true,
+          },
+        });
 
     sendSuccess(res, {
       application,
@@ -242,22 +286,31 @@ export const updateRecruiterApplicationStatus = async (
     const { id } = req.params;
     const data = updateStatusSchema.parse(req.body);
 
-    const application = await prisma.recruiterApplication.findUnique({
-      where: { id },
-    });
+    const useFirestore = shouldReadFromFirestore('recruiters');
+
+    const application: any = useFirestore
+      ? await findFirestoreRecruiterApplicationById(id)
+      : await prisma.recruiterApplication.findUnique({
+          where: { id },
+        });
 
     if (!application) {
       sendError(res, 'Recruiter application not found', 404);
       return;
     }
 
-    const updated = await prisma.recruiterApplication.update({
-      where: { id },
-      data: {
-        status: data.status,
-        adminNotes: data.adminNotes !== undefined ? data.adminNotes : application.adminNotes,
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreRecruiterApplication(id, {
+          status: data.status,
+          adminNotes: data.adminNotes !== undefined ? data.adminNotes : application.adminNotes,
+        })
+      : await prisma.recruiterApplication.update({
+          where: { id },
+          data: {
+            status: data.status,
+            adminNotes: data.adminNotes !== undefined ? data.adminNotes : application.adminNotes,
+          },
+        });
 
     await logAudit({
       req,
@@ -295,10 +348,13 @@ export const approveRecruiterApplication = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    const useFirestore = shouldReadFromFirestore('recruiters');
 
-    const application = await prisma.recruiterApplication.findUnique({
-      where: { id },
-    });
+    const application: any = useFirestore
+      ? await findFirestoreRecruiterApplicationById(id)
+      : await prisma.recruiterApplication.findUnique({
+          where: { id },
+        });
 
     if (!application) {
       sendError(res, 'Recruiter application not found', 404);
@@ -308,15 +364,17 @@ export const approveRecruiterApplication = async (
     const email = application.email.trim().toLowerCase();
 
     // Check if account already exists
-    const existingUser = await prisma.user.findUnique({
-      where: { email },
-      select: {
-        id: true,
-        recruiterId: true,
-        role: true,
-        isActive: true,
-      },
-    });
+    const existingUser = useFirestore
+      ? await findFirestoreUserByEmail(email)
+      : await prisma.user.findUnique({
+          where: { email },
+          select: {
+            id: true,
+            recruiterId: true,
+            role: true,
+            isActive: true,
+          },
+        });
 
     if (existingUser) {
       // If already a recruiter, ensure application is marked approved
@@ -325,10 +383,14 @@ export const approveRecruiterApplication = async (
         existingUser.role === 'FREELANCE_RECRUITER'
       ) {
         if (application.status !== 'APPROVED') {
-          await prisma.recruiterApplication.update({
-            where: { id },
-            data: { status: 'APPROVED' },
-          });
+          if (useFirestore) {
+            await updateFirestoreRecruiterApplication(id, { status: 'APPROVED' });
+          } else {
+            await prisma.recruiterApplication.update({
+              where: { id },
+              data: { status: 'APPROVED' },
+            });
+          }
         }
 
         sendSuccess(
@@ -351,8 +413,6 @@ export const approveRecruiterApplication = async (
       return;
     }
 
-    const recruiterId = await generateRecruiterId();
-
     // Generate compliant temporary password and password setup token
     const temporaryPassword = `Orrica@${crypto.randomBytes(4).toString('hex')}`;
     const passwordHash = await bcrypt.hash(temporaryPassword, 12);
@@ -363,54 +423,63 @@ export const approveRecruiterApplication = async (
     const tokenExpiry = new Date(Date.now() + 48 * 60 * 60 * 1000);
 
     // Atomic transaction: create user + permissions + mark application approved
-    const { createdRecruiter, updatedApplication } = await prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({
-        data: {
+    const { createdRecruiter, updatedApplication }: { createdRecruiter: any; updatedApplication: any } = useFirestore
+      ? await approveFirestoreRecruiterApplicationAtomic({
+          application,
           email,
           passwordHash,
-          fullName: application.fullName.trim(),
-          role: 'FREELANCE_RECRUITER',
-          phone: application.phone.trim(),
-          recruiterId,
-          recruiterType: 'FREELANCER',
-          mustSetPassword: true,
-          resetPasswordToken: tokenHash,
-          resetPasswordExpires: tokenExpiry,
-        },
-        select: {
-          id: true,
-          recruiterId: true,
-          email: true,
-          fullName: true,
-          role: true,
-          phone: true,
-          recruiterType: true,
-          isActive: true,
-          createdAt: true,
-        },
-      });
+          tokenHash,
+          tokenExpiry,
+        })
+      : await prisma.$transaction(async (tx) => {
+          const recruiterId = await generateRecruiterId();
+          const user = await tx.user.create({
+            data: {
+              email,
+              passwordHash,
+              fullName: application.fullName.trim(),
+              role: 'FREELANCE_RECRUITER',
+              phone: application.phone.trim(),
+              recruiterId,
+              recruiterType: 'FREELANCER',
+              mustSetPassword: true,
+              resetPasswordToken: tokenHash,
+              resetPasswordExpires: tokenExpiry,
+            },
+            select: {
+              id: true,
+              recruiterId: true,
+              email: true,
+              fullName: true,
+              role: true,
+              phone: true,
+              recruiterType: true,
+              isActive: true,
+              createdAt: true,
+            },
+          });
 
-      await tx.recruiterPermission.create({
-        data: {
-          recruiterId: user.id,
-          dashboard: true,
-          candidates: true,
-          jobs: true,
-          applications: true,
-          interviews: true,
-          payouts: false,
-          reports: true,
-          settings: true,
-        },
-      });
+          await tx.recruiterPermission.create({
+            data: {
+              recruiterId: user.id,
+              dashboard: true,
+              candidates: true,
+              jobs: true,
+              applications: true,
+              interviews: true,
+              payouts: false,
+              reports: true,
+              settings: true,
+            },
+          });
 
-      const app = await tx.recruiterApplication.update({
-        where: { id },
-        data: { status: 'APPROVED' },
-      });
+          const app = await tx.recruiterApplication.update({
+            where: { id },
+            data: { status: 'APPROVED' },
+          });
 
-      return { createdRecruiter: user, updatedApplication: app };
-    });
+          return { createdRecruiter: user, updatedApplication: app };
+        });
 
     await logAudit({
       req,

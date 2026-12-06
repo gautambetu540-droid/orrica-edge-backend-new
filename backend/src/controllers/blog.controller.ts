@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { FieldValue } from 'firebase-admin/firestore';
 import { createFirestoreRecord } from '../repositories/firestoreCreateRepository';
 import { replaceFirestoreRecord } from '../repositories/firestoreReplaceRepository';
 import { deleteFirestoreBlog } from '../repositories/firestoreDeleteRepository';
@@ -7,6 +8,14 @@ import { findPublishedFirestoreBlog } from '../repositories/firestoreBlogDetailR
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { listPublishedFirestoreBlogs } from '../repositories/firestorePublishedBlogRepository';
+import {
+  deleteFirestoreBlogPostDoc,
+  generateFirestoreBlogPostDoc,
+  listFirestoreAdminBlogs,
+  updateFirestoreBlogPostDoc,
+} from '../repositories/firestoreJobClientRepository';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { sendSuccess, sendError } from '../utils/response';
@@ -95,9 +104,19 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
 
     const categoryValue = typeof category === 'string' ? category.trim() : '';
     const searchValue = typeof search === 'string' ? search.trim() : '';
-    // Explicit staging-only opt-in; writes and other endpoints remain PostgreSQL.
-    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_LIST_ENABLED === 'true') {
-      sendSuccess(res, await listPublishedFirestoreBlogs(categoryValue, searchValue, pageNum, limitNum));
+    if (
+      shouldReadFromFirestore('blogs') ||
+      (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_LIST_ENABLED === 'true')
+    ) {
+      const cacheKey = `blogs:${categoryValue || 'all'}:${searchValue}:${pageNum}:${limitNum}`;
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        sendSuccess(res, cached);
+        return;
+      }
+      const result = await listPublishedFirestoreBlogs(categoryValue, searchValue, pageNum, limitNum);
+      cache.set(cacheKey, result, 120);
+      sendSuccess(res, result);
       return;
     }
     const cacheKey = `blogs:${categoryValue || 'all'}:${searchValue}:${pageNum}:${limitNum}`;
@@ -166,13 +185,12 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
 
 export const getAdminBlogPosts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_ADMIN_BLOG_LIST_ENABLED === 'true') {
-      const snapshot = await requireFirestoreDb().collection('blogPosts').get();
-      const fields = ['id','title','slug','category','excerpt','contentMarkdown','featuredImage','authorName','authorRole','readingTime','isFeatured','status','publishedAt','views','metaTitle','metaDescription','ogImage','createdAt','updatedAt'];
-      const posts = snapshot.docs.map(doc => doc.data())
-        .sort((a,b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')) || String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
-        .map(row => Object.fromEntries(fields.map(key => [key,row[key] ?? null])));
-      sendSuccess(res, {posts,pagination:{total:posts.length,page:1,limit:posts.length || 1,totalPages:1}});
+    if (
+      shouldReadFromFirestore('blogs') ||
+      (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_ADMIN_BLOG_LIST_ENABLED === 'true')
+    ) {
+      const posts = await listFirestoreAdminBlogs();
+      sendSuccess(res, { posts, pagination: { total: posts.length, page: 1, limit: posts.length || 1, totalPages: 1 } });
       return;
     }
     const posts = await prisma.blogPost.findMany({
@@ -217,9 +235,33 @@ export const getAdminBlogPosts = async (req: Request, res: Response, next: NextF
 export const getBlogPostBySlug = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { slug } = req.params;
-    if (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_DETAIL_ENABLED === 'true') {
+    if (
+      shouldReadFromFirestore('blogs') ||
+      (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_DETAIL_ENABLED === 'true')
+    ) {
+      const cacheKey = `blog:slug:${slug}`;
+      const cached = cache.get(cacheKey) as CachedBlogResult | undefined;
+      if (cached) {
+        if (cached.post?.id) {
+          void requireFirestoreDb()
+            .collection(FIRESTORE_COLLECTIONS.blogPosts)
+            .doc(cached.post.id)
+            .update({ views: FieldValue.increment(1) })
+            .catch(() => {});
+        }
+        sendSuccess(res, cached);
+        return;
+      }
       const result = await findPublishedFirestoreBlog(slug);
       if (!result) { sendError(res, 'Article not found', 404); return; }
+      cache.set(cacheKey, result, 180);
+      if (result.post?.id) {
+        void requireFirestoreDb()
+          .collection(FIRESTORE_COLLECTIONS.blogPosts)
+          .doc(String(result.post.id))
+          .update({ views: FieldValue.increment(1) })
+          .catch(() => {});
+      }
       sendSuccess(res, result);
       return;
     }
@@ -284,6 +326,18 @@ export const createBlogPost = async (req: Request, res: Response, next: NextFunc
   try {
     const data = blogPostSchema.parse(normalizeBlogPayload(req.body));
 
+    if (shouldReadFromFirestore('blogs')) {
+      const post = await generateFirestoreBlogPostDoc(data);
+      invalidateBlogCaches();
+      sendSuccess(
+        res,
+        { post },
+        data.status === 'PUBLISHED' ? 'Article published successfully' : 'Article saved as draft',
+        201
+      );
+      return;
+    }
+
     if (emulatorBlogWrites()) {
       const now = new Date().toISOString();
       const post = { ...data, id: randomUUID(), views: 0, createdAt: now, updatedAt: now,
@@ -332,6 +386,18 @@ export const updateBlogPost = async (req: Request, res: Response, next: NextFunc
   try {
     const { id } = req.params;
     const updateData = blogPostUpdateSchema.parse(normalizeBlogPayload(req.body));
+
+    if (shouldReadFromFirestore('blogs')) {
+      const { existing, post } = await updateFirestoreBlogPostDoc(id, updateData);
+      invalidateBlogCaches(String(existing.slug || ''));
+      if (post.slug && post.slug !== existing.slug) invalidateBlogCaches(String(post.slug));
+      sendSuccess(
+        res,
+        { post },
+        post.status === 'PUBLISHED' ? 'Article published successfully' : 'Article updated successfully'
+      );
+      return;
+    }
 
     if (emulatorBlogWrites()) {
       if (!id || id.includes('/') || id === '.' || id === '..') { sendError(res,'Article not found',404); return; }
@@ -399,6 +465,13 @@ export const updateBlogPost = async (req: Request, res: Response, next: NextFunc
 export const deleteBlogPost = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { id } = req.params;
+
+    if (shouldReadFromFirestore('blogs')) {
+      const existing = await deleteFirestoreBlogPostDoc(id);
+      invalidateBlogCaches(String(existing.slug || ''));
+      sendSuccess(res, null, 'Article deleted successfully');
+      return;
+    }
 
     if (emulatorBlogWrites()) {
       if (!id || id.includes('/') || id === '.' || id === '..') { sendError(res,'Article not found',404); return; }

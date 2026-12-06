@@ -7,6 +7,10 @@ import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { config } from '../config';
 import { decryptMfaSecret, encryptMfaSecret } from '../services/mfaCrypto.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreUserById, updateFirestoreUser } from '../repositories/firestoreAuthRepository';
+
+const useFirestoreMfa = () => shouldReadFromFirestore('auth');
 
 const setupSchema = z.object({
   code: z.string().regex(/^\d{6}$/, 'Authentication code must be 6 digits'),
@@ -36,6 +40,12 @@ const generateBackupCodes = (): { plain: string[]; hashes: string[] } => {
 
 const getAuthenticatedUser = async (userId?: string) => {
   if (!userId) return null;
+
+  if (useFirestoreMfa()) {
+    const user = await findFirestoreUserById(userId);
+    if (!user || !user.isActive) return null;
+    return user;
+  }
 
   return prisma.user.findFirst({
     where: { id: userId, isActive: true },
@@ -85,14 +95,22 @@ export const setupMfa = async (
     const qrCode = await QRCode.toDataURL(uri);
 
     // Store the pending secret. MFA becomes active only after OTP verification.
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreMfa()) {
+      await updateFirestoreUser(user.id, {
         mfaSecret: encryptMfaSecret(secret),
         mfaEnabled: false,
-        mfaBackupCodes: { set: [] },
-      },
-    });
+        mfaBackupCodes: [],
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          mfaSecret: encryptMfaSecret(secret),
+          mfaEnabled: false,
+          mfaBackupCodes: { set: [] },
+        },
+      });
+    }
 
     res.json({
       success: true,
@@ -157,24 +175,32 @@ export const verifyMfaSetup = async (
       return;
     }
 
-    // Upgrade any legacy plaintext secret to encrypted storage after a successful verification.
-    if (decryptedSecret.legacy) {
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { mfaSecret: encryptMfaSecret(decryptedSecret.secret) },
-      });
-    }
-
     const backupCodes = generateBackupCodes();
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreMfa()) {
+      await updateFirestoreUser(user.id, {
+        mfaSecret: decryptedSecret.legacy ? encryptMfaSecret(decryptedSecret.secret) : user.mfaSecret,
         mfaEnabled: true,
         mfaBackupCodes: backupCodes.hashes,
-        lastLoginAt: new Date(),
-      },
-    });
+        lastLoginAt: new Date().toISOString(),
+      });
+    } else {
+      if (decryptedSecret.legacy) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { mfaSecret: encryptMfaSecret(decryptedSecret.secret) },
+        });
+      }
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          mfaEnabled: true,
+          mfaBackupCodes: backupCodes.hashes,
+          lastLoginAt: new Date(),
+        },
+      });
+    }
 
     const accessToken = jwt.sign(
       { userId: user.id, email: user.email, role: user.role },
@@ -236,7 +262,7 @@ export const verifyMfaChallenge = async (
 
     let valid = false;
     let remainingBackupCodes: string[] = Array.isArray(user.mfaBackupCodes)
-      ? user.mfaBackupCodes.filter((value): value is string => typeof value === 'string')
+      ? user.mfaBackupCodes.filter((value: unknown): value is string => typeof value === 'string')
       : [];
 
     if (data.token) {
@@ -265,24 +291,32 @@ export const verifyMfaChallenge = async (
       return;
     }
 
-    if (decryptedSecret.legacy) {
+    if (useFirestoreMfa()) {
+      await updateFirestoreUser(user.id, {
+        ...(decryptedSecret.legacy ? { mfaSecret: encryptMfaSecret(decryptedSecret.secret) } : {}),
+        ...(data.backupCode ? { mfaBackupCodes: remainingBackupCodes } : {}),
+        lastLoginAt: new Date().toISOString(),
+      });
+    } else {
+      if (decryptedSecret.legacy) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { mfaSecret: encryptMfaSecret(decryptedSecret.secret) },
+        });
+      }
+
+      if (data.backupCode) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { mfaBackupCodes: remainingBackupCodes },
+        });
+      }
+
       await prisma.user.update({
         where: { id: user.id },
-        data: { mfaSecret: encryptMfaSecret(decryptedSecret.secret) },
+        data: { lastLoginAt: new Date() },
       });
     }
-
-    if (data.backupCode) {
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { mfaBackupCodes: remainingBackupCodes },
-      });
-    }
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    });
 
     const accessToken = jwt.sign(
       { userId: user.id, email: user.email, role: user.role },
@@ -328,7 +362,7 @@ export const getMfaStatus = async (
     }
 
     const backupCodes = Array.isArray(user.mfaBackupCodes)
-      ? user.mfaBackupCodes.filter((value): value is string => typeof value === 'string')
+      ? user.mfaBackupCodes.filter((value: unknown): value is string => typeof value === 'string')
       : [];
 
     res.json({

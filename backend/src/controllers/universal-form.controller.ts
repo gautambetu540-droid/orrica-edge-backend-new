@@ -6,6 +6,21 @@ import { sendSuccess, sendError } from '../utils/response';
 import { createNotification, createNotifications } from '../services/notification.service';
 import { generateCandidateCode, generateApplicationCode } from '../utils/codeGenerators';
 import { normalizeIndianPhone } from '../utils/phone';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { createFirestoreModelDoc, updateFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
+import { listFirestoreActiveAdminUserIds } from '../repositories/firestoreRecruitmentRepository';
+import {
+  countFirestoreUniversalFormSubmissions,
+  ensureFirestoreDefaultUniversalForm,
+  findFirestoreUniversalFormById,
+  findFirestoreUniversalFormBySlug,
+  findFirestoreUniversalFormJob,
+  getUniqueFirestoreUniversalFormSlug,
+  listFirestoreUniversalFormsWithCounts,
+  listFirestoreUniversalFormSubmissions,
+  resolveFirestoreUniversalFormRecruiter,
+  submitFirestorePublicUniversalFormAtomic,
+} from '../repositories/firestoreOperationsRepository';
 
 const universalFormBodySchema = z.object({
   name: z.string().min(2).max(120).optional(),
@@ -44,6 +59,9 @@ const normalizeSlug = (value: string): string => {
 
 const getUniqueSlug = async (requestedSlug: string, excludeId?: string): Promise<string> => {
   const base = normalizeSlug(requestedSlug);
+  if (shouldReadFromFirestore('universalForms')) {
+    return getUniqueFirestoreUniversalFormSlug(base, excludeId);
+  }
   let candidate = base;
   let counter = 2;
 
@@ -94,6 +112,9 @@ const resolveRecruiterRef = async (value: unknown) => {
   if (!ref) return null;
 
   try {
+    if (shouldReadFromFirestore('universalForms')) {
+      return await resolveFirestoreUniversalFormRecruiter(ref);
+    }
     const recruiter = await prisma.user.findFirst({
       where: {
         role: { in: ['RECRUITER', 'FREELANCE_RECRUITER', 'TEAM_LEADER', 'ADMIN', 'SUPER_ADMIN'] },
@@ -164,6 +185,10 @@ const validateConfiguredFields = (fields: Array<Record<string, unknown>>): strin
 
 export const ensureDefaultUniversalForm = async (): Promise<void> => {
   try {
+    if (shouldReadFromFirestore('universalForms')) {
+      await ensureFirestoreDefaultUniversalForm(defaultFields);
+      return;
+    }
     const existing = await prisma.universalForm.findUnique({
       where: { slug: 'candidates-form' },
       select: { id: true },
@@ -189,15 +214,17 @@ export const ensureDefaultUniversalForm = async (): Promise<void> => {
 
 export const getUniversalForms = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const forms = await prisma.universalForm.findMany({
-      where: {
-        slug: { not: 'system-walk-in-locations' },
-      },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        _count: { select: { submissions: true } },
-      },
-    });
+    const forms: any[] = shouldReadFromFirestore('universalForms')
+      ? await listFirestoreUniversalFormsWithCounts()
+      : await prisma.universalForm.findMany({
+          where: {
+            slug: { not: 'system-walk-in-locations' },
+          },
+          orderBy: { createdAt: 'desc' },
+          include: {
+            _count: { select: { submissions: true } },
+          },
+        });
 
     sendSuccess(res, {
       forms: forms.map((form) => ({
@@ -222,10 +249,18 @@ export const getUniversalForms = async (req: Request, res: Response, next: NextF
 
 export const getUniversalFormById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const form = await prisma.universalForm.findUnique({
-      where: { id: req.params.id },
-      include: { _count: { select: { submissions: true } } },
-    });
+    const useFirestore = shouldReadFromFirestore('universalForms');
+    const form: any = useFirestore
+      ? await (async () => {
+          const found = await findFirestoreUniversalFormById(req.params.id);
+          if (!found) return null;
+          const subCount = await countFirestoreUniversalFormSubmissions(found.id);
+          return { ...found, _count: { submissions: subCount } };
+        })()
+      : await prisma.universalForm.findUnique({
+          where: { id: req.params.id },
+          include: { _count: { select: { submissions: true } } },
+        });
 
     if (!form) {
       sendError(res, 'Universal Form not found', 404);
@@ -257,17 +292,27 @@ export const createUniversalForm = async (req: Request, res: Response, next: Nex
 
     const slug = await getUniqueSlug(data.slug || 'candidates-form');
 
-    const form = await prisma.universalForm.create({
-      data: {
-        name: data.name || 'Candidates Form',
-        slug,
-        description: data.description ?? null,
-        fields,
-        successMessage: data.successMessage ?? 'Thank you. Your candidate profile has been submitted successfully.',
-        isActive: data.isActive ?? true,
-        createdById: req.user?.userId || null,
-      },
-    });
+    const form: any = shouldReadFromFirestore('universalForms')
+      ? await createFirestoreModelDoc('universalForm', {
+          name: data.name || 'Candidates Form',
+          slug,
+          description: data.description ?? null,
+          fields,
+          successMessage: data.successMessage ?? 'Thank you. Your candidate profile has been submitted successfully.',
+          isActive: data.isActive ?? true,
+          createdById: req.user?.userId || null,
+        })
+      : await prisma.universalForm.create({
+          data: {
+            name: data.name || 'Candidates Form',
+            slug,
+            description: data.description ?? null,
+            fields,
+            successMessage: data.successMessage ?? 'Thank you. Your candidate profile has been submitted successfully.',
+            isActive: data.isActive ?? true,
+            createdById: req.user?.userId || null,
+          },
+        });
 
     sendSuccess(
       res,
@@ -290,9 +335,12 @@ export const updateUniversalForm = async (req: Request, res: Response, next: Nex
   try {
     const data = universalFormBodySchema.parse(req.body);
 
-    const existing = await prisma.universalForm.findUnique({
-      where: { id: req.params.id },
-    });
+    const useFirestore = shouldReadFromFirestore('universalForms');
+    const existing: any = useFirestore
+      ? await findFirestoreUniversalFormById(req.params.id)
+      : await prisma.universalForm.findUnique({
+          where: { id: req.params.id },
+        });
 
     if (!existing) {
       sendError(res, 'Universal Form not found', 404);
@@ -313,22 +361,34 @@ export const updateUniversalForm = async (req: Request, res: Response, next: Nex
 
     const slug = data.slug ? await getUniqueSlug(data.slug, existing.id) : existing.slug;
 
-    const updated = await prisma.universalForm.update({
-      where: { id: existing.id },
-      data: {
-        name: data.name ?? existing.name,
-        slug,
-        description: data.description === undefined ? existing.description : data.description,
-        fields,
-        successMessage:
-          data.successMessage === undefined ? existing.successMessage : data.successMessage,
-        isActive: data.isActive ?? existing.isActive,
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreModelDoc('universalForm', existing.id, {
+          name: data.name ?? existing.name,
+          slug,
+          description: data.description === undefined ? existing.description : data.description,
+          fields,
+          successMessage:
+            data.successMessage === undefined ? existing.successMessage : data.successMessage,
+          isActive: data.isActive ?? existing.isActive,
+        })
+      : await prisma.universalForm.update({
+          where: { id: existing.id },
+          data: {
+            name: data.name ?? existing.name,
+            slug,
+            description: data.description === undefined ? existing.description : data.description,
+            fields,
+            successMessage:
+              data.successMessage === undefined ? existing.successMessage : data.successMessage,
+            isActive: data.isActive ?? existing.isActive,
+          },
+        });
 
-    const count = await prisma.universalFormSubmission.count({
-      where: { formId: updated.id },
-    });
+    const count = useFirestore
+      ? await countFirestoreUniversalFormSubmissions(updated.id)
+      : await prisma.universalFormSubmission.count({
+          where: { formId: updated.id },
+        });
 
     sendSuccess(res, {
       form: {
@@ -344,20 +404,30 @@ export const updateUniversalForm = async (req: Request, res: Response, next: Nex
 
 export const deleteUniversalForm = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const existing = await prisma.universalForm.findUnique({
-      where: { id: req.params.id },
-      select: { id: true, name: true, slug: true },
-    });
+    const useFirestore = shouldReadFromFirestore('universalForms');
+    const existing: any = useFirestore
+      ? await findFirestoreUniversalFormById(req.params.id)
+      : await prisma.universalForm.findUnique({
+          where: { id: req.params.id },
+          select: { id: true, name: true, slug: true },
+        });
 
     if (!existing) {
       sendError(res, 'Universal Form not found', 404);
       return;
     }
 
-    const updated = await prisma.universalForm.update({
-      where: { id: existing.id },
-      data: { isActive: false },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreModelDoc(
+          'universalForm',
+          existing.id,
+          { isActive: false },
+          { skipUniqueFields: ['slug'] }
+        )
+      : await prisma.universalForm.update({
+          where: { id: existing.id },
+          data: { isActive: false },
+        });
 
     sendSuccess(res, {
       form: {
@@ -377,20 +447,22 @@ export const getPublicUniversalForm = async (req: Request, res: Response, next: 
   try {
     const slug = normalizeSlug(req.params.slug);
 
-    const form = await prisma.universalForm.findFirst({
-      where: {
-        slug,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        name: true,
-        slug: true,
-        description: true,
-        fields: true,
-        successMessage: true,
-      },
-    });
+    const form: any = shouldReadFromFirestore('universalForms')
+      ? await findFirestoreUniversalFormBySlug(slug, true)
+      : await prisma.universalForm.findFirst({
+          where: {
+            slug,
+            isActive: true,
+          },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            description: true,
+            fields: true,
+            successMessage: true,
+          },
+        });
 
     if (!form) {
       sendError(res, 'Candidate form not found or inactive', 404);
@@ -412,14 +484,18 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
   try {
     const slug = normalizeSlug(req.params.slug);
 
+    const useFirestore = shouldReadFromFirestore('universalForms');
+
     // Support slug lookup with safe fallback to default 'candidates-form'
-    const form =
-      (await prisma.universalForm.findFirst({
-        where: { slug, isActive: true },
-      })) ||
-      (await prisma.universalForm.findFirst({
-        where: { slug: 'candidates-form', isActive: true },
-      }));
+    const form: any = useFirestore
+      ? (await findFirestoreUniversalFormBySlug(slug, true)) ||
+        (await findFirestoreUniversalFormBySlug('candidates-form', true))
+      : (await prisma.universalForm.findFirst({
+          where: { slug, isActive: true },
+        })) ||
+        (await prisma.universalForm.findFirst({
+          where: { slug: 'candidates-form', isActive: true },
+        }));
 
     if (!form) {
       sendError(res, 'Candidate form not found or inactive', 404);
@@ -445,16 +521,18 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
 
     if (rawJobId) {
       try {
-        targetJob = await prisma.job.findFirst({
-          where: {
-            OR: [
-              { id: rawJobId },
-              { jobCode: { equals: rawJobId, mode: 'insensitive' } },
-              { slug: { equals: rawJobId, mode: 'insensitive' } },
-            ],
-          },
-          select: { id: true, title: true, status: true },
-        });
+        targetJob = useFirestore
+          ? await findFirestoreUniversalFormJob(rawJobId)
+          : await prisma.job.findFirst({
+              where: {
+                OR: [
+                  { id: rawJobId },
+                  { jobCode: { equals: rawJobId, mode: 'insensitive' } },
+                  { slug: { equals: rawJobId, mode: 'insensitive' } },
+                ],
+              },
+              select: { id: true, title: true, status: true },
+            });
 
         if (!targetJob) {
           jobNotice = `Referenced job "${rawJobId}" is no longer available. Candidate registered under general talent pool.`;
@@ -564,141 +642,160 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
     };
 
     // 4. Persistence within Transaction
-    const result = await prisma.$transaction(async (tx) => {
-      const existingByEmail = await tx.candidate.findUnique({
-        where: { email },
-      });
-
-      const existingByPhone = existingByEmail
-        ? null
-        : await tx.candidate.findFirst({
-            where: { phone: { endsWith: phoneDigits } },
+    const result: any = useFirestore
+      ? await submitFirestorePublicUniversalFormAtomic({
+          form,
+          email,
+          phoneDigits,
+          candidateData,
+          recruiter,
+          targetJob,
+          uploadResult,
+          body,
+          rawJobId,
+          jobNotice,
+          recruiterRef,
+          originalFileName: req.file?.originalname || null,
+        })
+      : await prisma.$transaction(async (tx) => {
+          const existingByEmail = await tx.candidate.findUnique({
+            where: { email },
           });
 
-      const existing = existingByEmail || existingByPhone;
+          const existingByPhone = existingByEmail
+            ? null
+            : await tx.candidate.findFirst({
+                where: { phone: { endsWith: phoneDigits } },
+              });
 
-      let candidate;
-      if (existing) {
-        candidate = await tx.candidate.update({
-          where: { id: existing.id },
-          data: {
-            ...candidateData,
-            email: existing.email,
-            resumeUrl: uploadResult?.fileUrl || existing.resumeUrl,
-            ...(recruiter
-              ? {
-                  ownerRecruiterId: recruiter.id,
-                  createdById: existing.createdById || recruiter.id,
-                  sourcingRecruiterId: existing.sourcingRecruiterId || recruiter.id,
-                }
-              : {}),
-          },
-        });
-      } else {
-        const candidateCode = await generateCandidateCode(tx);
+          const existing = existingByEmail || existingByPhone;
 
-        candidate = await tx.candidate.create({
-          data: {
-            candidateCode,
-            email,
-            resumeUrl: uploadResult?.fileUrl || '',
-            ...candidateData,
-            ownerRecruiterId: recruiter?.id || null,
-            createdById: recruiter?.id || null,
-            sourcingRecruiterId: recruiter?.id || null,
-            status: recruiter ? 'Screening' : 'New',
-          },
-        });
-      }
+          let candidate;
+          if (existing) {
+            candidate = await tx.candidate.update({
+              where: { id: existing.id },
+              data: {
+                ...candidateData,
+                email: existing.email,
+                resumeUrl: uploadResult?.fileUrl || existing.resumeUrl,
+                ...(recruiter
+                  ? {
+                      ownerRecruiterId: recruiter.id,
+                      createdById: existing.createdById || recruiter.id,
+                      sourcingRecruiterId: existing.sourcingRecruiterId || recruiter.id,
+                    }
+                  : {}),
+              },
+            });
+          } else {
+            const candidateCode = await generateCandidateCode(tx);
 
-      let application = null;
-      const isJobActive = targetJob && String(targetJob.status).toUpperCase() === 'PUBLISHED';
+            candidate = await tx.candidate.create({
+              data: {
+                candidateCode,
+                email,
+                resumeUrl: uploadResult?.fileUrl || '',
+                ...candidateData,
+                ownerRecruiterId: recruiter?.id || null,
+                createdById: recruiter?.id || null,
+                sourcingRecruiterId: recruiter?.id || null,
+                status: recruiter ? 'Screening' : 'New',
+              },
+            });
+          }
 
-      if (isJobActive && targetJob) {
-        const existingApplication = await tx.application.findUnique({
-          where: {
-            jobId_candidateId: {
-              jobId: targetJob.id,
-              candidateId: candidate.id,
-            },
-          },
-          select: { id: true },
-        });
+          let application = null;
+          const isJobActive = targetJob && String(targetJob.status).toUpperCase() === 'PUBLISHED';
 
-        if (!existingApplication) {
-          const appCode = await generateApplicationCode(tx);
-          application = await tx.application.create({
+          if (isJobActive && targetJob) {
+            const existingApplication = await tx.application.findUnique({
+              where: {
+                jobId_candidateId: {
+                  jobId: targetJob.id,
+                  candidateId: candidate.id,
+                },
+              },
+              select: { id: true },
+            });
+
+            if (!existingApplication) {
+              const appCode = await generateApplicationCode(tx);
+              application = await tx.application.create({
+                data: {
+                  applicationCode: appCode,
+                  candidateId: candidate.id,
+                  jobId: targetJob.id,
+                  recruiterId: recruiter?.id || null,
+                  stage: 'APPLIED',
+                  status: 'Submitted',
+                  timeline: [{
+                    stage: 'APPLIED',
+                    at: new Date().toISOString(),
+                    by: recruiter?.id || 'PUBLIC_FORM',
+                  }],
+                },
+              });
+            } else {
+              application = existingApplication;
+            }
+          }
+
+          const activity = await tx.candidateActivity.create({
             data: {
-              applicationCode: appCode,
               candidateId: candidate.id,
-              jobId: targetJob.id,
+              userId: recruiter?.id || null,
               recruiterId: recruiter?.id || null,
-              stage: 'APPLIED',
-              status: 'Submitted',
-              timeline: [{
-                stage: 'APPLIED',
-                at: new Date().toISOString(),
-                by: recruiter?.id || 'PUBLIC_FORM',
-              }],
+              applicationId: application?.id || null,
+              jobId: isJobActive && targetJob ? targetJob.id : null,
+              action: 'PUBLIC_FORM_SUBMITTED',
+              notes: String(body.feedback || body.notes || jobNotice || '').trim() || null,
+              metadata: {
+                formSlug: form.slug,
+                recruiterRef: recruiter?.recruiterId || recruiterRef || null,
+                jobTitle: targetJob?.title || body.jobTitle || body.targetJobTitle || null,
+                rawJobId: rawJobId || null,
+                jobNotice: jobNotice || null,
+                source: 'UNIVERSAL_PUBLIC_FORM',
+              },
             },
           });
-        } else {
-          application = existingApplication;
-        }
-      }
 
-      const activity = await tx.candidateActivity.create({
-        data: {
-          candidateId: candidate.id,
-          userId: recruiter?.id || null,
-          recruiterId: recruiter?.id || null,
-          applicationId: application?.id || null,
-          jobId: isJobActive && targetJob ? targetJob.id : null,
-          action: 'PUBLIC_FORM_SUBMITTED',
-          notes: String(body.feedback || body.notes || jobNotice || '').trim() || null,
-          metadata: {
-            formSlug: form.slug,
-            recruiterRef: recruiter?.recruiterId || recruiterRef || null,
-            jobTitle: targetJob?.title || body.jobTitle || body.targetJobTitle || null,
-            rawJobId: rawJobId || null,
-            jobNotice: jobNotice || null,
-            source: 'UNIVERSAL_PUBLIC_FORM',
-          },
-        },
-      });
+          const submission = await tx.universalFormSubmission.create({
+            data: {
+              formId: form.id,
+              candidateId: candidate.id,
+              payload: {
+                ...body,
+                recruiterRef: recruiter?.recruiterId || recruiterRef || null,
+                jobId: targetJob?.id || rawJobId || null,
+                jobTitle: targetJob?.title || body.jobTitle || body.targetJobTitle || null,
+                jobNotice: jobNotice || null,
+                resumeFileName: uploadResult?.key || req.file?.originalname || null,
+              },
+              resumeUrl: uploadResult?.fileUrl || null,
+              resumeFileName: req.file?.originalname || null,
+            },
+          });
 
-      const submission = await tx.universalFormSubmission.create({
-        data: {
-          formId: form.id,
-          candidateId: candidate.id,
-          payload: {
-            ...body,
-            recruiterRef: recruiter?.recruiterId || recruiterRef || null,
-            jobId: targetJob?.id || rawJobId || null,
-            jobTitle: targetJob?.title || body.jobTitle || body.targetJobTitle || null,
-            jobNotice: jobNotice || null,
-            resumeFileName: uploadResult?.key || req.file?.originalname || null,
-          },
-          resumeUrl: uploadResult?.fileUrl || null,
-          resumeFileName: req.file?.originalname || null,
-        },
-      });
-
-      return { candidate, submission, application, activity };
-    });
+          return { candidate, submission, application, activity };
+        });
 
     // 5. Post-Submission Notification (Safe)
     try {
-      const adminUsers = await prisma.user.findMany({
-        where: {
-          role: { in: ['ADMIN', 'SUPER_ADMIN'] },
-          isActive: true,
-        },
-        select: { id: true },
-      });
+      const adminUserIds = useFirestore
+        ? await listFirestoreActiveAdminUserIds()
+        : (
+            await prisma.user.findMany({
+              where: {
+                role: { in: ['ADMIN', 'SUPER_ADMIN'] },
+                isActive: true,
+              },
+              select: { id: true },
+            })
+          ).map((a) => a.id);
 
       const userIdsToNotify = new Set<string>();
-      adminUsers.forEach((a) => userIdsToNotify.add(a.id));
+      adminUserIds.forEach((uid) => userIdsToNotify.add(uid));
       if (recruiter?.id) userIdsToNotify.add(recruiter.id);
 
       if (userIdsToNotify.size > 0) {
@@ -759,27 +856,37 @@ export const getUniversalFormSubmissions = async (req: Request, res: Response, n
     const { page = '1', limit = '20' } = req.query;
     const pageNum = Math.max(1, Number.parseInt(String(page), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, Number.parseInt(String(limit), 10) || 20));
-    const skip = (pageNum - 1) * limitNum;
+    const useFirestore = shouldReadFromFirestore('universalForms');
 
-    const form = await prisma.universalForm.findUnique({
-      where: { id: req.params.id },
-      select: { id: true },
-    });
+    const form: any = useFirestore
+      ? await findFirestoreUniversalFormById(req.params.id)
+      : await prisma.universalForm.findUnique({
+          where: { id: req.params.id },
+          select: { id: true },
+        });
 
     if (!form) {
       sendError(res, 'Universal Form not found', 404);
       return;
     }
 
-    const [total, submissions] = await Promise.all([
-      prisma.universalFormSubmission.count({ where: { formId: form.id } }),
-      prisma.universalFormSubmission.findMany({
-        where: { formId: form.id },
-        orderBy: { createdAt: 'desc' },
-        skip,
-        take: limitNum,
-      }),
-    ]);
+    const [total, submissions] = useFirestore
+      ? await (async () => {
+          const r = await listFirestoreUniversalFormSubmissions(form.id, pageNum, limitNum);
+          return [r.total, r.submissions] as const;
+        })()
+      : await (async () => {
+          const skip = (pageNum - 1) * limitNum;
+          return prisma.$transaction([
+            prisma.universalFormSubmission.count({ where: { formId: form.id } }),
+            prisma.universalFormSubmission.findMany({
+              where: { formId: form.id },
+              orderBy: { createdAt: 'desc' },
+              skip,
+              take: limitNum,
+            }),
+          ]);
+        })();
 
     sendSuccess(res, {
       submissions,

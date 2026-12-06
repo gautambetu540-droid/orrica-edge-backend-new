@@ -3,6 +3,12 @@ import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { computeWorkingDays } from '../utils/workingDays';
 import { normalizeIndianPhone } from '../utils/phone';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  getFirestoreSubAdminTeamRecruiters,
+  listFirestoreSubAdminsWithStats,
+  queryFirestoreSubAdminSelectedCandidates,
+} from '../repositories/firestoreOperationsRepository';
 
 const SELECTED_STATUSES = [
   'Selected',
@@ -34,6 +40,10 @@ const buildDateFilter = (from?: Date, to?: Date) => {
  * Helper to build team recruiter IDs and codes for a given Sub-Admin
  */
 export const getSubAdminTeamRecruiters = async (subAdminId: string) => {
+  if (shouldReadFromFirestore('subAdmin')) {
+    return getFirestoreSubAdminTeamRecruiters(subAdminId);
+  }
+
   const directRecruiters = await prisma.user.findMany({
     where: {
       OR: [
@@ -102,6 +112,12 @@ export const getSubAdminsList = async (req: Request, res: Response, next: NextFu
 
     if (userRole !== 'SUPER_ADMIN' && userRole !== 'ADMIN' && userRole !== 'SUB_ADMIN') {
       sendError(res, 'Forbidden: Insufficient privileges to view Sub-Admin roster.', 403);
+      return;
+    }
+
+    if (shouldReadFromFirestore('subAdmin')) {
+      const listWithStats = await listFirestoreSubAdminsWithStats(userRole, currentUserId);
+      sendSuccess(res, { subAdmins: listWithStats });
       return;
     }
 
@@ -225,6 +241,156 @@ export const getSubAdminSelectedCandidates = async (req: Request, res: Response,
     let targetSubAdminId: string = String(subAdminId || 'ALL');
     if (userRole === 'SUB_ADMIN') {
       targetSubAdminId = currentUserId || '';
+    }
+
+    if (shouldReadFromFirestore('subAdmin')) {
+      const fromDate = parseDate(dateFrom);
+      const toDate = parseDate(dateTo);
+      if (toDate) toDate.setHours(23, 59, 59, 999);
+
+      const {
+        total,
+        rawCandidates,
+        allMatchingForStats,
+        subAdminMap,
+        activeTeamRecruitersCount,
+      } = await queryFirestoreSubAdminSelectedCandidates({
+        targetSubAdminId,
+        recruiterId: recruiterId ? String(recruiterId) : undefined,
+        clientId: clientId ? String(clientId) : undefined,
+        joiningStatus: joiningStatus ? String(joiningStatus) : undefined,
+        fromDate,
+        toDate,
+        search: search ? String(search) : undefined,
+        sortBy: String(sortBy || 'selection_newest'),
+        pageNum,
+        limitNum,
+      });
+
+      const candidates = rawCandidates.map((c: any) => {
+        let resolvedSubAdminId: string | null = null;
+        let resolvedSubAdminName = 'Direct Admin / Unassigned';
+        let resolvedSubAdminEmail: string | null = null;
+
+        if (c.teamLeader?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.teamLeader.id;
+          resolvedSubAdminName = c.teamLeader.fullName;
+          resolvedSubAdminEmail = c.teamLeader.email;
+        } else if (c.ownerRecruiter?.teamLeader?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.ownerRecruiter.teamLeader.id;
+          resolvedSubAdminName = c.ownerRecruiter.teamLeader.fullName;
+          resolvedSubAdminEmail = c.ownerRecruiter.teamLeader.email;
+        } else if (c.sourcingRecruiter?.teamLeader?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.sourcingRecruiter.teamLeader.id;
+          resolvedSubAdminName = c.sourcingRecruiter.teamLeader.fullName;
+          resolvedSubAdminEmail = c.sourcingRecruiter.teamLeader.email;
+        } else if (c.createdBy?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.createdBy.id;
+          resolvedSubAdminName = c.createdBy.fullName;
+          resolvedSubAdminEmail = c.createdBy.email;
+        } else if (c.applications?.[0]?.teamLeader?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.applications[0].teamLeader.id;
+          resolvedSubAdminName = c.applications[0].teamLeader.fullName;
+          resolvedSubAdminEmail = c.applications[0].teamLeader.email;
+        } else if (c.applications?.[0]?.recruiter?.teamLeader?.role === 'SUB_ADMIN') {
+          resolvedSubAdminId = c.applications[0].recruiter.teamLeader.id;
+          resolvedSubAdminName = c.applications[0].recruiter.teamLeader.fullName;
+          resolvedSubAdminEmail = c.applications[0].recruiter.teamLeader.email;
+        } else if (targetSubAdminId !== 'ALL' && subAdminMap.has(targetSubAdminId)) {
+          const sa = subAdminMap.get(targetSubAdminId)!;
+          resolvedSubAdminId = sa.id;
+          resolvedSubAdminName = sa.fullName;
+          resolvedSubAdminEmail = sa.email;
+        }
+
+        const primaryRecruiter =
+          c.ownerRecruiter || c.sourcingRecruiter || c.applications?.[0]?.recruiter || null;
+        const primaryJob = c.applications?.[0]?.job;
+        const effectiveJoiningStatus =
+          c.actualJoiningStatus || (c.status === 'Joined' ? 'Joined' : 'Selected');
+
+        let workingDays =
+          c.totalWorkingDays !== null && c.totalWorkingDays !== undefined ? c.totalWorkingDays : 0;
+        if (c.totalWorkingDays === null || c.totalWorkingDays === undefined) {
+          const computed = computeWorkingDays(
+            c.actualJoiningStatus || c.status,
+            c.dateOfJoin || undefined,
+            c.lastWorkingDate || undefined
+          );
+          workingDays = computed.totalWorkingDays || 0;
+        }
+
+        return {
+          id: c.id,
+          candidateCode: c.candidateCode,
+          name: c.name || c.fullName,
+          fullName: c.fullName,
+          phone: c.phone,
+          email: c.email,
+          clientName: c.clientName || c.client?.companyName || '—',
+          clientId: c.clientId,
+          jobTitle: primaryJob?.title || primaryJob?.jobCode || 'Direct Talent Pool',
+          jobCode: primaryJob?.jobCode || null,
+          subAdminId: resolvedSubAdminId,
+          subAdminName: resolvedSubAdminName,
+          subAdminEmail: resolvedSubAdminEmail,
+          assignedRecruiterId: primaryRecruiter?.id || c.ownerRecruiterId || c.sourcingRecruiterId || null,
+          assignedRecruiterName: primaryRecruiter?.fullName || 'Platform Recruiter',
+          assignedRecruiterCode: primaryRecruiter?.recruiterId || '—',
+          selectionDate: c.selectionDate,
+          dateOfJoin: c.dateOfJoin,
+          actualJoiningStatus: effectiveJoiningStatus,
+          totalWorkingDays: workingDays,
+          lastWorkingDate: c.lastWorkingDate,
+          updatedAt: c.updatedAt,
+          resumeUrl: c.resumeUrl,
+        };
+      });
+
+      let totalJoined = 0;
+      let pendingJoining = 0;
+      let notJoined = 0;
+      for (const cand of allMatchingForStats) {
+        const st = String(cand.actualJoiningStatus || cand.status || '').toLowerCase();
+        if (st.includes('joined') && !st.includes('not joined') && !st.includes('pending')) {
+          totalJoined++;
+        } else if (st.includes('not joined') || st.includes('dropped') || st.includes('exited') || st.includes('rejected')) {
+          notJoined++;
+        } else {
+          pendingJoining++;
+        }
+      }
+
+      const targetSubAdminRecord =
+        targetSubAdminId !== 'ALL' && subAdminMap.has(targetSubAdminId)
+          ? subAdminMap.get(targetSubAdminId)
+          : null;
+
+      sendSuccess(res, {
+        candidates,
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limitNum)),
+        },
+        stats: {
+          totalSelectedCandidates: allMatchingForStats.length,
+          totalJoined,
+          pendingJoining,
+          notJoined,
+          totalRecruiters: activeTeamRecruitersCount,
+          totalActiveSelections: Math.max(0, allMatchingForStats.length - notJoined),
+        },
+        subAdminInfo: targetSubAdminRecord
+          ? {
+              id: targetSubAdminRecord.id,
+              name: targetSubAdminRecord.fullName,
+              email: targetSubAdminRecord.email,
+            }
+          : null,
+      });
+      return;
     }
 
     const andFilters: any[] = [
@@ -649,6 +815,82 @@ export const exportSubAdminSelectedCandidates = async (req: Request, res: Respon
     let targetSubAdminId: string = String(subAdminId || 'ALL');
     if (userRole === 'SUB_ADMIN') {
       targetSubAdminId = currentUserId || '';
+    }
+
+    if (shouldReadFromFirestore('subAdmin')) {
+      const fromDate = parseDate(dateFrom);
+      const toDate = parseDate(dateTo);
+      if (toDate) toDate.setHours(23, 59, 59, 999);
+
+      const { rawCandidates } = await queryFirestoreSubAdminSelectedCandidates({
+        targetSubAdminId,
+        recruiterId: recruiterId ? String(recruiterId) : undefined,
+        clientId: clientId ? String(clientId) : undefined,
+        joiningStatus: joiningStatus ? String(joiningStatus) : undefined,
+        fromDate,
+        toDate,
+        search: search ? String(search) : undefined,
+        sortBy: 'selection_newest',
+      });
+
+      const headers = [
+        'Candidate Code',
+        'Candidate Name',
+        'Contact Number',
+        'Email',
+        'Client Name',
+        'Job / Process',
+        'Sub Admin Name',
+        'Assigned Recruiter',
+        'Selection Date',
+        'Date of Joining (DOJ)',
+        'Joining Status',
+        'Total Working Days',
+        'Last Updated',
+      ];
+      const escapeCsv = (val: any): string => {
+        if (val === null || val === undefined) return '""';
+        return `"${String(val).replace(/"/g, '""')}"`;
+      };
+      const rows = rawCandidates.map((c: any) => {
+        const subAdminName =
+          c.teamLeader?.role === 'SUB_ADMIN'
+            ? c.teamLeader.fullName
+            : c.ownerRecruiter?.teamLeader?.role === 'SUB_ADMIN'
+              ? c.ownerRecruiter.teamLeader.fullName
+              : c.sourcingRecruiter?.teamLeader?.role === 'SUB_ADMIN'
+                ? c.sourcingRecruiter.teamLeader.fullName
+                : 'Direct Admin / Unassigned';
+        const rec = c.ownerRecruiter || c.sourcingRecruiter || c.applications?.[0]?.recruiter;
+        const recName = rec ? `${rec.fullName} (${rec.recruiterId || 'REC'})` : 'Platform Recruiter';
+        const client = c.clientName || c.client?.companyName || '—';
+        const job = c.applications?.[0]?.job?.title || c.applications?.[0]?.job?.jobCode || 'Direct Sourcing';
+        const selDate = c.selectionDate ? new Date(c.selectionDate).toISOString().split('T')[0] : '—';
+        const doj = c.dateOfJoin ? new Date(c.dateOfJoin).toISOString().split('T')[0] : '—';
+        const status = c.actualJoiningStatus || c.status || 'Selected';
+        const updated = c.updatedAt ? new Date(c.updatedAt).toISOString().split('T')[0] : '—';
+        return [
+          escapeCsv(c.candidateCode),
+          escapeCsv(c.fullName),
+          escapeCsv(c.phone),
+          escapeCsv(c.email),
+          escapeCsv(client),
+          escapeCsv(job),
+          escapeCsv(subAdminName),
+          escapeCsv(recName),
+          escapeCsv(selDate),
+          escapeCsv(doj),
+          escapeCsv(status),
+          escapeCsv(c.totalWorkingDays || 0),
+          escapeCsv(updated),
+        ].join(',');
+      });
+      const csvContent = [headers.join(','), ...rows].join('\n');
+      const timestamp = new Date().toISOString().split('T')[0];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="Sub_Admin_Selected_Candidates_${timestamp}.csv"`);
+      res.send(csvContent);
+      return;
     }
 
     const andFilters: any[] = [

@@ -4,13 +4,17 @@ import path from 'path';
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 const isProduction = (process.env.NODE_ENV || 'development') === 'production';
+const dataStoreMode = (process.env.DATA_STORE_MODE || 'postgres').trim().toLowerCase();
 
-// Safe environment verification: log notice instead of crashing if JWT secrets are not yet customized in Render
+// Safe environment verification: log notice instead of crashing if secrets are not yet customized in Render
 if (isProduction) {
   const missingSecrets: string[] = [];
   if (!process.env.JWT_ACCESS_SECRET) missingSecrets.push('JWT_ACCESS_SECRET');
   if (!process.env.JWT_REFRESH_SECRET) missingSecrets.push('JWT_REFRESH_SECRET');
-  if (!process.env.DATABASE_URL) missingSecrets.push('DATABASE_URL');
+  if (dataStoreMode !== 'firestore' && !process.env.DATABASE_URL) missingSecrets.push('DATABASE_URL');
+  if (dataStoreMode === 'firestore' && !process.env.FIREBASE_SERVICE_ACCOUNT && !process.env.FIRESTORE_EMULATOR_HOST) {
+    missingSecrets.push('FIREBASE_SERVICE_ACCOUNT');
+  }
   if (missingSecrets.length > 0) {
     console.warn(
       `[SECURITY NOTICE] Missing environment variable(s) on production host: ${missingSecrets.join(

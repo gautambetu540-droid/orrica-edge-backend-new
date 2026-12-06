@@ -1,4 +1,9 @@
 import { prisma } from '../prisma/client';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreCandidateForStatus,
+  executeFirestoreCandidateStatusTransaction,
+} from '../repositories/firestoreRecruitmentRepository';
 import {
   resolvePipelineStage,
   resolveOperationalStatus,
@@ -81,41 +86,45 @@ export async function applyCandidateStatusChange(
     };
   }
 
+  const isFirestore = shouldReadFromFirestore('candidates');
+
   // 2. Fetch existing candidate
-  const existing = await prisma.candidate.findFirst({
-    where: {
-      OR: [{ id: candidateId }, { candidateCode: candidateId }],
-    },
-    select: {
-      id: true,
-      candidateCode: true,
-      name: true,
-      fullName: true,
-      status: true,
-      operationalStatus: true,
-      pipelineStage: true,
-      followUpAt: true,
-      nextActionDate: true,
-      walkInDate: true,
-      walkInTime: true,
-      walkInStatus: true,
-      walkInResponse: true,
-      clientName: true,
-      clientId: true,
-      feedback: true,
-      notes: true,
-      dateOfJoin: true,
-      actualJoiningStatus: true,
-      ownerRecruiterId: true,
-      sourcingRecruiterId: true,
-      createdById: true,
-      assignedRecruiterIds: true,
-      updatedAt: true,
-      ownerRecruiter: {
-        select: { id: true, recruiterId: true, fullName: true, email: true, phone: true },
-      },
-    },
-  });
+  const existing: any = isFirestore
+    ? await findFirestoreCandidateForStatus(candidateId)
+    : await prisma.candidate.findFirst({
+        where: {
+          OR: [{ id: candidateId }, { candidateCode: candidateId }],
+        },
+        select: {
+          id: true,
+          candidateCode: true,
+          name: true,
+          fullName: true,
+          status: true,
+          operationalStatus: true,
+          pipelineStage: true,
+          followUpAt: true,
+          nextActionDate: true,
+          walkInDate: true,
+          walkInTime: true,
+          walkInStatus: true,
+          walkInResponse: true,
+          clientName: true,
+          clientId: true,
+          feedback: true,
+          notes: true,
+          dateOfJoin: true,
+          actualJoiningStatus: true,
+          ownerRecruiterId: true,
+          sourcingRecruiterId: true,
+          createdById: true,
+          assignedRecruiterIds: true,
+          updatedAt: true,
+          ownerRecruiter: {
+            select: { id: true, recruiterId: true, fullName: true, email: true, phone: true },
+          },
+        },
+      });
 
   if (!existing) {
     return { success: false, statusCode: 404, message: 'Candidate not found.' };
@@ -200,49 +209,64 @@ export async function applyCandidateStatusChange(
 
   // 6. Transactional Execution
   try {
-    const updated = await prisma.$transaction(async (tx) => {
-      const candidate = await tx.candidate.update({
-        where: { id: existing.id },
-        data: updateData,
-        include: {
-          ownerRecruiter: {
-            select: { id: true, recruiterId: true, fullName: true, email: true, phone: true },
-          },
-        },
+    let updated: any;
+    if (isFirestore) {
+      const firestorePatch = { ...updateData };
+      const incrementCallAttempts = Boolean(opStatus !== undefined && opStatus && opStatus !== 'Not Called');
+      delete firestorePatch.callAttempts;
+      updated = await executeFirestoreCandidateStatusTransaction({
+        existing,
+        updateData: firestorePatch,
+        incrementCallAttempts,
+        userId,
+        sourceActivity,
+        finalRemarks,
       });
-
-      // Stage transition recording
-      if (updateData.pipelineStage !== undefined && updateData.pipelineStage !== existing.pipelineStage) {
-        await (tx as any).candidateStageTransition.create({
-          data: {
-            candidateId: existing.id,
-            fromStage: existing.pipelineStage || null,
-            toStage: updateData.pipelineStage,
-            changedById: userId || null,
-            sourceActivity: sourceActivity || 'MANUAL_UPDATE',
-            notes: finalRemarks || null,
+    } else {
+      updated = await prisma.$transaction(async (tx) => {
+        const candidate = await tx.candidate.update({
+          where: { id: existing.id },
+          data: updateData,
+          include: {
+            ownerRecruiter: {
+              select: { id: true, recruiterId: true, fullName: true, email: true, phone: true },
+            },
           },
         });
-      }
 
-      // Application status sync (strictly inside transaction)
-      const apps = await tx.application.findMany({
-        where: { candidateId: existing.id },
-        select: { id: true, status: true },
-      });
+        // Stage transition recording
+        if (updateData.pipelineStage !== undefined && updateData.pipelineStage !== existing.pipelineStage) {
+          await (tx as any).candidateStageTransition.create({
+            data: {
+              candidateId: existing.id,
+              fromStage: existing.pipelineStage || null,
+              toStage: updateData.pipelineStage,
+              changedById: userId || null,
+              sourceActivity: sourceActivity || 'MANUAL_UPDATE',
+              notes: finalRemarks || null,
+            },
+          });
+        }
 
-      for (const app of apps) {
-        await tx.application.update({
-          where: { id: app.id },
-          data: {
-            status: updateData.status,
-            updatedAt: new Date(),
-          },
+        // Application status sync (strictly inside transaction)
+        const apps = await tx.application.findMany({
+          where: { candidateId: existing.id },
+          select: { id: true, status: true },
         });
-      }
 
-      return candidate;
-    });
+        for (const app of apps) {
+          await tx.application.update({
+            where: { id: app.id },
+            data: {
+              status: updateData.status,
+              updatedAt: new Date(),
+            },
+          });
+        }
+
+        return candidate;
+      });
+    }
 
     return {
       success: true,

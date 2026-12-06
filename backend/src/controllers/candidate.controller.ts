@@ -35,6 +35,29 @@ import {
 } from '../services/candidateStatus.service';
 import { normalizeIndianPhone, formatIndianPhone, isValidIndianPhone } from '../utils/phone';
 import { findDuplicateCandidate } from '../services/duplicateCandidate.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreUserById } from '../repositories/firestoreAuthRepository';
+import { findFirestoreRecruiterByIdOrCode } from '../repositories/firestoreRecruiterOperationsRepository';
+import {
+  addFirestoreCandidateActivity,
+  assignFirestoreCandidateAtomic,
+  assignFirestoreJobToSingleCandidate,
+  canUserAccessFirestoreCandidate,
+  checkFirestoreDuplicateApplication,
+  createFirestoreCandidateAtomic,
+  deleteFirestoreCandidateCascade,
+  findFirestoreCandidateBasicByIdentifier,
+  findFirestoreCandidatesByIdentifiers,
+  findFirestoreJobByIdOrCode,
+  getFirestoreCandidateActivities,
+  getFirestoreCandidateChangesSince,
+  getFirestoreCandidateTimelines,
+  hydrateFirestoreCandidate,
+  listFirestoreCandidatesDirectory,
+  listFirestoreUsersByIdsOrRecruiterIds,
+  recruiterSubmitFirestoreCandidateAtomic,
+  updateFirestoreCandidateAtomic,
+} from '../repositories/firestoreCandidateRepository';
 
 export {
   PIPELINE_STAGES,
@@ -281,6 +304,10 @@ const buildDateFilter = (from?: Date, to?: Date) => {
 // Team Leader sees all candidates in their pod.
 // Recruiters see only their owned, sourced, created, or assigned candidates.
 export const canAccessCandidate = async (req: Request, candidateIdentifier: string): Promise<boolean> => {
+  if (shouldReadFromFirestore('candidates')) {
+    return canUserAccessFirestoreCandidate(req, candidateIdentifier);
+  }
+
   const user = req.user;
   if (!user) return false;
   if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') return true;
@@ -402,22 +429,24 @@ const enrichCandidatesWithRecruiters = async (candidatesList: any[]): Promise<an
   }
 
   const recruiterUsers = recruiterIdSet.size > 0
-    ? await prisma.user.findMany({
-        where: {
-          OR: [
-            { id: { in: Array.from(recruiterIdSet) } },
-            { recruiterId: { in: Array.from(recruiterIdSet) } },
-          ],
-        },
-        select: {
-          id: true,
-          recruiterId: true,
-          fullName: true,
-          email: true,
-          role: true,
-          recruiterType: true,
-        },
-      })
+    ? (shouldReadFromFirestore('candidates')
+        ? await listFirestoreUsersByIdsOrRecruiterIds(recruiterIdSet)
+        : await prisma.user.findMany({
+            where: {
+              OR: [
+                { id: { in: Array.from(recruiterIdSet) } },
+                { recruiterId: { in: Array.from(recruiterIdSet) } },
+              ],
+            },
+            select: {
+              id: true,
+              recruiterId: true,
+              fullName: true,
+              email: true,
+              role: true,
+              recruiterType: true,
+            },
+          }))
     : [];
 
   const recruiterMap = new Map<string, { id: string; recruiterId?: string | null; name: string; fullName: string; email?: string }>();
@@ -649,6 +678,31 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
 
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = Math.min(5000, Math.max(1, parseInt(String(limit), 10) || 20));
+
+    if (shouldReadFromFirestore('candidates')) {
+      const { candidates, statusCounts, total } = await listFirestoreCandidatesDirectory({
+        query: req.query as Record<string, any>,
+        user: req.user,
+        pageNum,
+        limitNum,
+        parseDate,
+      });
+      const enrichedCandidates = await enrichCandidatesWithRecruiters(candidates);
+      const maskedCandidates = maskCandidatesListForRole(enrichedCandidates, req.user?.role);
+
+      sendSuccess(res, {
+        candidates: maskedCandidates,
+        statusCounts,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      });
+      return;
+    }
+
     const skip = (pageNum - 1) * limitNum;
 
     const from = parseDate(dateFrom);
@@ -1200,11 +1254,15 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
       sourcingRecruiterId = currentUserId || null;
     }
 
+    const useFirestore = shouldReadFromFirestore('candidates');
+
     if (sourcingRecruiterId && !teamLeaderId) {
-      const recruiter = await prisma.user.findUnique({
-        where: { id: sourcingRecruiterId },
-        select: { teamLeaderId: true },
-      });
+      const recruiter = useFirestore
+        ? await findFirestoreUserById(sourcingRecruiterId)
+        : await prisma.user.findUnique({
+            where: { id: sourcingRecruiterId },
+            select: { teamLeaderId: true },
+          });
       if (recruiter?.teamLeaderId) {
         teamLeaderId = recruiter.teamLeaderId;
       }
@@ -1221,15 +1279,17 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
     const targetJobIdentifier = data.jobId || data.targetJobId;
     let targetJob: { id: string; jobCode: string; title: string; department: string | null } | null = null;
     if (targetJobIdentifier) {
-      targetJob = await prisma.job.findFirst({
-        where: {
-          OR: [
-            { id: targetJobIdentifier },
-            { jobCode: targetJobIdentifier },
-          ],
-        },
-        select: { id: true, jobCode: true, title: true, department: true },
-      });
+      targetJob = useFirestore
+        ? ((await findFirestoreJobByIdOrCode(targetJobIdentifier)) as any)
+        : await prisma.job.findFirst({
+            where: {
+              OR: [
+                { id: targetJobIdentifier },
+                { jobCode: targetJobIdentifier },
+              ],
+            },
+            select: { id: true, jobCode: true, title: true, department: true },
+          });
     }
 
     const candidateName = data.name || data.fullName || 'Candidate';
@@ -1242,132 +1302,148 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
     const expSal = data.expectedSalary ?? data.expectedCtc ?? null;
     const candidateNotes = data.notes || data.recruiterRemarks || null;
 
-    const candidate = await prisma.$transaction(async (tx) => {
-      // 7. Auto-incrementing candidate code: CND-XXXXXX
-      const candidateCode = await generateCandidateCode(tx);
+    const candidatePayload = {
+      name: candidateName,
+      fullName: candidateName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      fatherName: data.fatherName || null,
+      dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : null,
+      gender: data.gender || null,
+      currentLocation: candidateLocation,
+      location: candidateLocation,
+      preferredLocation: data.preferredLocation || null,
+      totalExperience: totalExp,
+      relevantExperience: relExp,
+      experienceYears: totalExp,
+      highestQualification: highestQual,
+      education: highestQual,
+      currentCompany: data.currentCompany || null,
+      currentDesignation: data.currentDesignation || null,
+      previousCompany: data.previousCompany || null,
+      noticePeriod: notice,
+      noticePeriodDays: data.noticePeriodDays || (typeof data.noticePeriod === 'number' ? data.noticePeriod : null),
+      currentSalary: currSal,
+      expectedSalary: expSal,
+      currentCtc: currSal,
+      expectedCtc: expSal,
+      skills: data.skills,
+      languages: data.languages,
+      resumeUrl: data.resumeUrl || '',
+      source: data.source || (userRole === 'RECRUITER' ? 'Recruiter Added' : 'Admin Created'),
+      tags: data.tags,
+      notes: candidateNotes,
+      feedback: data.feedback,
+      dateOfJoin: data.dateOfJoin,
+      walkInStatus: data.walkInStatus,
+      walkInResponse: data.walkInResponse,
+      walkInDate: data.walkInDate,
+      walkInTime: data.walkInTime,
+      followUpAt: data.followUpAt,
+      followUpCompletedAt: data.followUpCompletedAt,
+      status: normalizeCandidateStatus(data.status || data.operationalStatus || 'Not Called'),
+      operationalStatus: data.operationalStatus ? normalizeCandidateStatus(data.operationalStatus) : (data.status ? normalizeCandidateStatus(data.status) : 'Not Called'),
+      pipelineStage: data.pipelineStage || null,
+      nextActionDate: data.nextActionDate || null,
+      nextActionType: data.nextActionType || null,
+      nextActionRemarks: data.nextActionRemarks || null,
+      sourcingRecruiterId,
+      teamLeaderId,
+      ownerRecruiterId,
+      createdById: currentUserId || null,
+    };
 
-      const created = await tx.candidate.create({
-        data: {
-          candidateCode,
-          name: candidateName,
-          fullName: candidateName,
-          email: cleanEmail,
-          phone: cleanPhone,
-          fatherName: data.fatherName || null,
-          dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : null,
-          gender: data.gender || null,
-          currentLocation: candidateLocation,
-          location: candidateLocation,
-          preferredLocation: data.preferredLocation || null,
-          totalExperience: totalExp,
-          relevantExperience: relExp,
-          experienceYears: totalExp,
-          highestQualification: highestQual,
-          education: highestQual,
-          currentCompany: data.currentCompany || null,
-          currentDesignation: data.currentDesignation || null,
-          previousCompany: data.previousCompany || null,
-          noticePeriod: notice,
-          noticePeriodDays: data.noticePeriodDays || (typeof data.noticePeriod === 'number' ? data.noticePeriod : null),
-          currentSalary: currSal,
-          expectedSalary: expSal,
-          currentCtc: currSal,
-          expectedCtc: expSal,
-          skills: data.skills,
-          languages: data.languages,
-          resumeUrl: data.resumeUrl || '',
-          source: data.source || (userRole === 'RECRUITER' ? 'Recruiter Added' : 'Admin Created'),
-          tags: data.tags,
-          notes: candidateNotes,
-          feedback: data.feedback,
-          dateOfJoin: data.dateOfJoin,
-          walkInStatus: data.walkInStatus,
-          walkInResponse: data.walkInResponse,
-          walkInDate: data.walkInDate,
-          walkInTime: data.walkInTime,
-          followUpAt: data.followUpAt,
-          followUpCompletedAt: data.followUpCompletedAt,
-          status: normalizeCandidateStatus(data.status || data.operationalStatus || 'Not Called'),
-          operationalStatus: data.operationalStatus ? normalizeCandidateStatus(data.operationalStatus) : (data.status ? normalizeCandidateStatus(data.status) : 'Not Called'),
-          pipelineStage: data.pipelineStage || null,
-          nextActionDate: data.nextActionDate || null,
-          nextActionType: data.nextActionType || null,
-          nextActionRemarks: data.nextActionRemarks || null,
-          sourcingRecruiterId,
-          teamLeaderId,
-          ownerRecruiterId,
-          createdById: currentUserId || null,
-        },
-        include: {
-          sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
-          teamLeader: { select: { id: true, fullName: true, email: true } },
-        },
-      });
+    const candidate: any = useFirestore
+      ? await createFirestoreCandidateAtomic({
+          candidatePayload,
+          targetJob: targetJob
+            ? { id: targetJob.id, jobCode: targetJob.jobCode, title: targetJob.title }
+            : null,
+          actorUserId: currentUserId || null,
+          actorEmail: req.user?.email,
+          actorRole: req.user?.role,
+        })
+      : await prisma.$transaction(async (tx) => {
+          // 7. Auto-incrementing candidate code: CND-XXXXXX
+          const candidateCode = await generateCandidateCode(tx);
 
-      // If target job was passed, link Application atomically
-      if (targetJob) {
-        const appCode = await generateApplicationCode(tx);
-        await tx.application.create({
-          data: {
-            applicationCode: appCode,
-            jobId: targetJob.id,
-            candidateId: created.id,
-            recruiterId: ownerRecruiterId || sourcingRecruiterId || null,
-            teamLeaderId: teamLeaderId || null,
-            status: 'Submitted',
-            stage: 'APPLIED',
-            reviewStatus: 'PENDING_TL_REVIEW',
-            appliedDate: new Date(),
-            timeline: [
-              {
-                stage: 'Submitted',
-                timestamp: new Date().toISOString(),
-                action: `Candidate added directly for job ${targetJob.title} (${targetJob.jobCode})`,
+          const created = await tx.candidate.create({
+            data: {
+              candidateCode,
+              ...candidatePayload,
+            },
+            include: {
+              sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
+              teamLeader: { select: { id: true, fullName: true, email: true } },
+            },
+          });
+
+          // If target job was passed, link Application atomically
+          if (targetJob) {
+            const appCode = await generateApplicationCode(tx);
+            await tx.application.create({
+              data: {
+                applicationCode: appCode,
+                jobId: targetJob.id,
+                candidateId: created.id,
+                recruiterId: ownerRecruiterId || sourcingRecruiterId || null,
+                teamLeaderId: teamLeaderId || null,
+                status: 'Submitted',
+                stage: 'APPLIED',
+                reviewStatus: 'PENDING_TL_REVIEW',
+                appliedDate: new Date(),
+                timeline: [
+                  {
+                    stage: 'Submitted',
+                    timestamp: new Date().toISOString(),
+                    action: `Candidate added directly for job ${targetJob.title} (${targetJob.jobCode})`,
+                  },
+                ],
               },
-            ],
-          },
-        });
-      }
+            });
+          }
 
-      // 1.D Audit Timeline record
-      await logCandidateTimeline({
-        candidateId: created.id,
-        userId: currentUserId || null,
-        userName: req.user?.email,
-        userRole: req.user?.role,
-        action: 'Candidate Created',
-        newStatus: created.status,
-        remarks: `Candidate profile created (${created.candidateCode}) by ${req.user?.email || 'User'}`,
-        client: tx,
-      });
-
-      if (created.walkInDate || created.walkInResponse || created.followUpAt) {
-        await tx.candidateActivity.create({
-          data: {
+          // 1.D Audit Timeline record
+          await logCandidateTimeline({
             candidateId: created.id,
             userId: currentUserId || null,
-            recruiterId: ownerRecruiterId,
-            action: 'WALK_IN_SCHEDULED',
-            metadata: {
-              walkInStatus: created.walkInStatus,
-              walkInResponse: created.walkInResponse,
-              walkInDate: created.walkInDate?.toISOString() ?? null,
-              walkInTime: created.walkInTime,
-              followUpAt: created.followUpAt?.toISOString() ?? null,
-            },
-          },
-        });
-      }
+            userName: req.user?.email,
+            userRole: req.user?.role,
+            action: 'Candidate Created',
+            newStatus: created.status,
+            remarks: `Candidate profile created (${created.candidateCode}) by ${req.user?.email || 'User'}`,
+            client: tx,
+          });
 
-      return created;
-    });
+          if (created.walkInDate || created.walkInResponse || created.followUpAt) {
+            await tx.candidateActivity.create({
+              data: {
+                candidateId: created.id,
+                userId: currentUserId || null,
+                recruiterId: ownerRecruiterId,
+                action: 'WALK_IN_SCHEDULED',
+                metadata: {
+                  walkInStatus: created.walkInStatus,
+                  walkInResponse: created.walkInResponse,
+                  walkInDate: created.walkInDate?.toISOString() ?? null,
+                  walkInTime: created.walkInTime,
+                  followUpAt: created.followUpAt?.toISOString() ?? null,
+                },
+              },
+            });
+          }
+
+          return created;
+        });
 
     let assignedName = 'Unassigned';
     if (candidate.ownerRecruiterId) {
-      const rec = await prisma.user.findUnique({
-        where: { id: candidate.ownerRecruiterId },
-        select: { fullName: true, email: true },
-      });
+      const rec = useFirestore
+        ? await findFirestoreUserById(candidate.ownerRecruiterId)
+        : await prisma.user.findUnique({
+            where: { id: candidate.ownerRecruiterId },
+            select: { fullName: true, email: true },
+          });
       if (rec) assignedName = rec.fullName || rec.email;
     }
 
@@ -1389,24 +1465,26 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
       },
     });
 
-    const fullCandidate = await prisma.candidate.findUnique({
-      where: { id: candidate.id },
-      include: {
-        sourcingRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
-        teamLeader: { select: { id: true, fullName: true, email: true } },
-        ownerRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
-        createdBy: { select: { id: true, fullName: true, role: true, recruiterId: true } },
-        applications: {
+    const fullCandidate = useFirestore
+      ? await hydrateFirestoreCandidate(candidate, { includeApplications: true })
+      : await prisma.candidate.findUnique({
+          where: { id: candidate.id },
           include: {
-            job: { select: { id: true, title: true, jobCode: true, department: true, location: true, workMode: true, employmentType: true } },
-            recruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
+            sourcingRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
             teamLeader: { select: { id: true, fullName: true, email: true } },
-            interviews: true,
+            ownerRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
+            createdBy: { select: { id: true, fullName: true, role: true, recruiterId: true } },
+            applications: {
+              include: {
+                job: { select: { id: true, title: true, jobCode: true, department: true, location: true, workMode: true, employmentType: true } },
+                recruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
+                teamLeader: { select: { id: true, fullName: true, email: true } },
+                interviews: true,
+              },
+              orderBy: { appliedDate: 'desc' },
+            },
           },
-          orderBy: { appliedDate: 'desc' },
-        },
-      },
-    });
+        });
 
     sendSuccess(res, { candidate: maskCandidateForRole(fullCandidate || candidate, req.user?.role) }, 'Candidate created successfully', 201);
   } catch (err) {
@@ -1425,21 +1503,30 @@ export const assignCandidate = async (req: Request, res: Response, next: NextFun
     const parsedBody = schema.parse(req.body);
     const rawRecruiterId = parsedBody.recruiterId !== undefined ? parsedBody.recruiterId : parsedBody.assignedRecruiterId;
 
-    const existing = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      include: {
-        applications: {
-          include: { job: { select: { title: true } } },
-          orderBy: { appliedDate: 'desc' },
-          take: 1,
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let existing: any = null;
+    if (useFirestore) {
+      const baseCand = await findFirestoreCandidateBasicByIdentifier(identifier);
+      if (baseCand) {
+        existing = await hydrateFirestoreCandidate(baseCand, { includeApplications: true });
+      }
+    } else {
+      existing = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: identifier },
+            { candidateCode: identifier },
+          ],
         },
-      },
-    });
+        include: {
+          applications: {
+            include: { job: { select: { title: true } } },
+            orderBy: { appliedDate: 'desc' },
+            take: 1,
+          },
+        },
+      });
+    }
     if (!existing) {
       sendError(res, 'Candidate not found', 404);
       return;
@@ -1449,16 +1536,18 @@ export const assignCandidate = async (req: Request, res: Response, next: NextFun
     let resolvedRecruiterUserId: string | null = null;
     if (rawRecruiterId) {
       const rId = String(rawRecruiterId).trim();
-      recruiter = await prisma.user.findFirst({
-        where: {
-          OR: [
-            { id: rId },
-            { recruiterId: rId },
-            { email: rId },
-          ],
-        },
-        select: { id: true, recruiterId: true, fullName: true, email: true, role: true },
-      });
+      recruiter = useFirestore
+        ? await findFirestoreRecruiterByIdOrCode(rId)
+        : await prisma.user.findFirst({
+            where: {
+              OR: [
+                { id: rId },
+                { recruiterId: rId },
+                { email: rId },
+              ],
+            },
+            select: { id: true, recruiterId: true, fullName: true, email: true, role: true },
+          });
       if (!recruiter) {
         sendError(res, 'Recruiter not found or inactive', 400);
         return;
@@ -1467,10 +1556,12 @@ export const assignCandidate = async (req: Request, res: Response, next: NextFun
     }
 
     const previousRecruiter = existing.ownerRecruiterId
-      ? await prisma.user.findUnique({
-          where: { id: existing.ownerRecruiterId },
-          select: { id: true, recruiterId: true, fullName: true, email: true },
-        })
+      ? (useFirestore
+          ? await findFirestoreUserById(existing.ownerRecruiterId)
+          : await prisma.user.findUnique({
+              where: { id: existing.ownerRecruiterId },
+              select: { id: true, recruiterId: true, fullName: true, email: true },
+            }))
       : null;
 
     const recruiterIdToStore = resolvedRecruiterUserId || (rawRecruiterId ? String(rawRecruiterId).trim() : null);
@@ -1512,82 +1603,97 @@ export const assignCandidate = async (req: Request, res: Response, next: NextFun
       newTags.push(`assignedRecruiters:${newAssignedRecruiterIds.join(',')}`);
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const candidate = await tx.candidate.update({
-        where: { id: existing.id },
-        data: {
-          ownerRecruiterId: recruiterIdToStore,
-          assignedRecruiterIds: newAssignedRecruiterIds,
-          tags: newTags,
-        },
-        include: {
-          ownerRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
-        },
-      });
-
-      await tx.candidateActivity.create({
-        data: {
-          candidateId: existing.id,
-          userId: req.user?.userId || null,
-          recruiterId,
-          action: 'OWNER_ASSIGNED',
-          metadata: {
-            candidateName,
-            candidateCode,
-            previousOwnerRecruiterId: existing.ownerRecruiterId,
-            previousOwnerRecruiterName: previousRecruiterName,
-            newOwnerRecruiterId: recruiterId,
-            newOwnerRecruiterName: assignedRecruiterName,
-            isReassign,
-            description: detailsDescription,
-          },
-        },
-      });
-
-      if (recruiterId) {
-        const jobTitle = existing.applications?.[0]?.job?.title || existing.currentDesignation || 'Job Opening';
-        await tx.notification.create({
-          data: {
-            userId: recruiterId,
-            title: isReassign ? 'Candidate Reassigned' : 'Candidate Assigned',
-            message: `A candidate has been ${isReassign ? 'reassigned' : 'assigned'} to you. ${candidateName} - ${jobTitle}`,
-            type: 'CANDIDATE_ASSIGNED',
-            link: `/candidates/${existing.id}`,
-          },
-        });
-      }
-
-      await tx.auditLog.create({
-        data: {
-          userId: req.user?.userId || null,
-          action: actionType,
-          module: 'CANDIDATES',
-          entity: 'Candidate',
-          entityId: existing.id,
-          oldValue: {
-            ownerRecruiterId: existing.ownerRecruiterId,
-            assignedRecruiterName: previousRecruiterName,
-            candidateName,
-            candidateCode,
-            candidateId: existing.id,
-            isReassign,
-          },
-          newValue: {
-            ownerRecruiterId: recruiterId,
-            assignedRecruiterName,
-            candidateName,
-            candidateCode,
-            candidateId: existing.id,
-            isReassign,
-            details: detailsDescription,
-          },
+    const updated = useFirestore
+      ? await assignFirestoreCandidateAtomic({
+          existing,
+          recruiterIdToStore,
+          newAssignedRecruiterIds,
+          newTags,
+          actorUserId: req.user?.userId || null,
+          actionType,
+          detailsDescription,
+          previousRecruiterName,
+          assignedRecruiterName,
+          isReassign,
           ipAddress: req.ip || req.socket?.remoteAddress || null,
           userAgent: req.headers['user-agent'] || null,
-        },
-      });
+        })
+      : await prisma.$transaction(async (tx) => {
+          const candidate = await tx.candidate.update({
+            where: { id: existing.id },
+            data: {
+              ownerRecruiterId: recruiterIdToStore,
+              assignedRecruiterIds: newAssignedRecruiterIds,
+              tags: newTags,
+            },
+            include: {
+              ownerRecruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
+            },
+          });
 
-      return candidate;
-    });
+          await tx.candidateActivity.create({
+            data: {
+              candidateId: existing.id,
+              userId: req.user?.userId || null,
+              recruiterId,
+              action: 'OWNER_ASSIGNED',
+              metadata: {
+                candidateName,
+                candidateCode,
+                previousOwnerRecruiterId: existing.ownerRecruiterId,
+                previousOwnerRecruiterName: previousRecruiterName,
+                newOwnerRecruiterId: recruiterId,
+                newOwnerRecruiterName: assignedRecruiterName,
+                isReassign,
+                description: detailsDescription,
+              },
+            },
+          });
+
+          if (recruiterId) {
+            const jobTitle = existing.applications?.[0]?.job?.title || existing.currentDesignation || 'Job Opening';
+            await tx.notification.create({
+              data: {
+                userId: recruiterId,
+                title: isReassign ? 'Candidate Reassigned' : 'Candidate Assigned',
+                message: `A candidate has been ${isReassign ? 'reassigned' : 'assigned'} to you. ${candidateName} - ${jobTitle}`,
+                type: 'CANDIDATE_ASSIGNED',
+                link: `/candidates/${existing.id}`,
+              },
+            });
+          }
+
+          await tx.auditLog.create({
+            data: {
+              userId: req.user?.userId || null,
+              action: actionType,
+              module: 'CANDIDATES',
+              entity: 'Candidate',
+              entityId: existing.id,
+              oldValue: {
+                ownerRecruiterId: existing.ownerRecruiterId,
+                assignedRecruiterName: previousRecruiterName,
+                candidateName,
+                candidateCode,
+                candidateId: existing.id,
+                isReassign,
+              },
+              newValue: {
+                ownerRecruiterId: recruiterId,
+                assignedRecruiterName,
+                candidateName,
+                candidateCode,
+                candidateId: existing.id,
+                isReassign,
+                details: detailsDescription,
+              },
+              ipAddress: req.ip || req.socket?.remoteAddress || null,
+              userAgent: req.headers['user-agent'] || null,
+            },
+          });
+
+          return candidate;
+        });
 
     sendSuccess(res, { candidate: maskCandidateForRole(updated, req.user?.role) }, 'Candidate recruiter assignment updated successfully');
   } catch (err) {
@@ -1599,16 +1705,19 @@ export const addCandidateActivity = async (req: Request, res: Response, next: Ne
   try {
     const identifier = req.params.id;
     const data = activitySchema.parse(req.body);
+    const useFirestore = shouldReadFromFirestore('candidates');
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      select: { id: true, ownerRecruiterId: true },
-    });
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [
+              { id: identifier },
+              { candidateCode: identifier },
+            ],
+          },
+          select: { id: true, ownerRecruiterId: true },
+        });
     if (!candidate || !(await canAccessCandidate(req, identifier))) {
       sendError(res, 'Candidate not found', 404);
       return;
@@ -1617,33 +1726,48 @@ export const addCandidateActivity = async (req: Request, res: Response, next: Ne
     let recruiterId = candidate.ownerRecruiterId || null;
     if (req.user?.role === 'RECRUITER') recruiterId = req.user.userId;
 
-    const activity = await prisma.candidateActivity.create({
-      data: {
-        candidateId: candidate.id,
-        userId: req.user?.userId || null,
-        recruiterId,
-        applicationId: data.applicationId,
-        jobId: data.jobId,
-        action: data.action,
-        notes: data.notes,
-        metadata: data.metadata,
-      },
-      include: {
-        recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
-      },
-    });
-
     const statusByAction: Record<string, string> = {
       SELECTED: 'Selected',
       JOINED: 'Joined',
       REJECTED: 'Rejected',
     };
-    if (statusByAction[data.action]) {
-      await prisma.candidate.update({
-        where: { id: candidate.id },
-        data: { status: statusByAction[data.action] },
-      });
-    }
+
+    const activity: any = useFirestore
+      ? await addFirestoreCandidateActivity({
+          candidateId: candidate.id,
+          userId: req.user?.userId || null,
+          recruiterId,
+          applicationId: data.applicationId,
+          jobId: data.jobId,
+          action: data.action,
+          notes: data.notes,
+          metadata: data.metadata,
+          nextCandidateStatus: statusByAction[data.action],
+        })
+      : await (async () => {
+          const created = await prisma.candidateActivity.create({
+            data: {
+              candidateId: candidate.id,
+              userId: req.user?.userId || null,
+              recruiterId,
+              applicationId: data.applicationId,
+              jobId: data.jobId,
+              action: data.action,
+              notes: data.notes,
+              metadata: data.metadata,
+            },
+            include: {
+              recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
+            },
+          });
+          if (statusByAction[data.action]) {
+            await prisma.candidate.update({
+              where: { id: candidate.id },
+              data: { status: statusByAction[data.action] },
+            });
+          }
+          return created;
+        })();
 
     sendSuccess(res, { activity }, 'Candidate activity recorded successfully', 201);
   } catch (err) {
@@ -1659,30 +1783,35 @@ export const getCandidateActivities = async (req: Request, res: Response, next: 
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      select: { id: true },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [
+              { id: identifier },
+              { candidateCode: identifier },
+            ],
+          },
+          select: { id: true },
+        });
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
       return;
     }
 
-    const activities = await prisma.candidateActivity.findMany({
-      where: { candidateId: candidate.id },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-      include: {
-        recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
-        user: { select: { id: true, fullName: true, role: true } },
-        job: { select: { id: true, title: true, jobCode: true } },
-      },
-    });
+    const activities = useFirestore
+      ? await getFirestoreCandidateActivities(candidate.id)
+      : await prisma.candidateActivity.findMany({
+          where: { candidateId: candidate.id },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+          include: {
+            recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
+            user: { select: { id: true, fullName: true, role: true } },
+            job: { select: { id: true, title: true, jobCode: true } },
+          },
+        });
     sendSuccess(res, { activities });
   } catch (err) {
     next(err);
@@ -1697,50 +1826,65 @@ export const getCandidateById = async (req: Request, res: Response, next: NextFu
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      include: {
-        sourcingRecruiter: {
-          select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true },
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let candidate: any = null;
+    if (useFirestore) {
+      const baseCand = await findFirestoreCandidateBasicByIdentifier(identifier);
+      if (baseCand) {
+        candidate = await hydrateFirestoreCandidate(baseCand, {
+          includeApplications: true,
+          includeTimelines: true,
+          includeActivities: true,
+          includeAssessments: true,
+          activitiesLimit: 200,
+        });
+      }
+    } else {
+      candidate = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: identifier },
+            { candidateCode: identifier },
+          ],
         },
-        teamLeader: {
-          select: { id: true, fullName: true, email: true },
-        },
-        ownerRecruiter: {
-          select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true },
-        },
-        createdBy: { select: { id: true, fullName: true, role: true, recruiterId: true } },
-        timelines: {
-          orderBy: { createdAt: 'desc' },
-        },
-        activities: {
-          orderBy: { createdAt: 'desc' },
-          take: 200,
-          include: {
-            recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
-            user: { select: { id: true, fullName: true, role: true } },
-            job: { select: { id: true, title: true, jobCode: true } },
+        include: {
+          sourcingRecruiter: {
+            select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true },
+          },
+          teamLeader: {
+            select: { id: true, fullName: true, email: true },
+          },
+          ownerRecruiter: {
+            select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true },
+          },
+          createdBy: { select: { id: true, fullName: true, role: true, recruiterId: true } },
+          timelines: {
+            orderBy: { createdAt: 'desc' },
+          },
+          activities: {
+            orderBy: { createdAt: 'desc' },
+            take: 200,
+            include: {
+              recruiter: { select: { id: true, recruiterId: true, fullName: true, recruiterType: true } },
+              user: { select: { id: true, fullName: true, role: true } },
+              job: { select: { id: true, title: true, jobCode: true } },
+            },
+          },
+          applications: {
+            include: {
+              job: { select: { id: true, title: true, jobCode: true, department: true, location: true, workMode: true, employmentType: true } },
+              recruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
+              teamLeader: { select: { id: true, fullName: true, email: true } },
+              interviews: true,
+            },
+            orderBy: { appliedDate: 'desc' },
+          },
+          assessmentAttempts: {
+            include: { assessment: { select: { title: true, category: true } } },
           },
         },
-        applications: {
-          include: {
-            job: { select: { id: true, title: true, jobCode: true, department: true, location: true, workMode: true, employmentType: true } },
-            recruiter: { select: { id: true, recruiterId: true, fullName: true, email: true, recruiterType: true } },
-            teamLeader: { select: { id: true, fullName: true, email: true } },
-            interviews: true,
-          },
-          orderBy: { appliedDate: 'desc' },
-        },
-        assessmentAttempts: {
-          include: { assessment: { select: { title: true, category: true } } },
-        },
-      },
-    });
+      });
+    }
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
@@ -1758,21 +1902,28 @@ export const getCandidateById = async (req: Request, res: Response, next: NextFu
 export const deleteCandidate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const identifier = req.params.id;
-    const existing = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      select: { id: true, candidateCode: true, fullName: true, email: true },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const existing: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [
+              { id: identifier },
+              { candidateCode: identifier },
+            ],
+          },
+          select: { id: true, candidateCode: true, fullName: true, email: true },
+        });
     if (!existing) {
       sendError(res, 'Candidate not found', 404);
       return;
     }
 
-    await prisma.candidate.delete({ where: { id: existing.id } });
+    if (useFirestore) {
+      await deleteFirestoreCandidateCascade(existing.id);
+    } else {
+      await prisma.candidate.delete({ where: { id: existing.id } });
+    }
 
     await logAudit({
       req,
@@ -1794,24 +1945,36 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
   try {
     const identifier = req.params.id;
     const data = updateCandidateSchema.parse(req.body);
-    const existing = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      include: {
-        applications: {
-          include: {
-            job: {
-              include: { client: true },
-            },
-          },
-          orderBy: { appliedDate: 'desc' },
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let existing: any = null;
+    if (useFirestore) {
+      const baseCand = await findFirestoreCandidateBasicByIdentifier(identifier);
+      if (baseCand) {
+        existing = await hydrateFirestoreCandidate(baseCand, {
+          includeApplications: true,
+          includeJobClient: true,
+        });
+      }
+    } else {
+      existing = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: identifier },
+            { candidateCode: identifier },
+          ],
         },
-      },
-    });
+        include: {
+          applications: {
+            include: {
+              job: {
+                include: { client: true },
+              },
+            },
+            orderBy: { appliedDate: 'desc' },
+          },
+        },
+      });
+    }
 
     if (!existing || !(await canAccessCandidate(req, identifier))) {
       sendError(res, 'Candidate not found', 404);
@@ -1992,10 +2155,12 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
     // Safely map recruiter assignment
     const targetRecruiterId = candidateData.ownerRecruiterId || assignedRecruiterId;
     if (targetRecruiterId && typeof targetRecruiterId === 'string') {
-      const recUser = await prisma.user.findFirst({
-        where: { id: targetRecruiterId },
-        select: { id: true },
-      });
+      const recUser = useFirestore
+        ? await findFirestoreUserById(targetRecruiterId)
+        : await prisma.user.findFirst({
+            where: { id: targetRecruiterId },
+            select: { id: true },
+          });
       if (recUser) {
         candidateData.ownerRecruiterId = recUser.id;
       }
@@ -2088,16 +2253,95 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
       finalAssignedRecruiterIds = Array.from(new Set(effectiveRecruiterIds.filter(Boolean)));
     }
 
+    const existingWalkInDateObj = existing.walkInDate ? new Date(existing.walkInDate) : null;
     const walkInWasRescheduled =
-      existing.walkInDate !== null &&
-      ((data.walkInDate != null && data.walkInDate.getTime() !== existing.walkInDate.getTime()) ||
+      existingWalkInDateObj !== null &&
+      ((data.walkInDate != null && data.walkInDate.getTime() !== existingWalkInDateObj.getTime()) ||
         (data.walkInTime !== undefined && data.walkInTime !== existing.walkInTime));
     if (walkInWasRescheduled && !rescheduleReason?.trim()) {
       sendError(res, 'A reason is required when rescheduling a walk-in.', 400);
       return;
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
+    if (useFirestore && isSelectionWorkflow) {
+      if (effectiveSelDate) candidateData.selectionDate = new Date(effectiveSelDate);
+      candidateData.actualJoiningStatus = effectiveJoiningStatus;
+      if (lastWorkingDate !== undefined || existing.lastWorkingDate) {
+        const lDate = lastWorkingDate !== undefined ? lastWorkingDate : existing.lastWorkingDate;
+        candidateData.lastWorkingDate = lDate ? new Date(lDate) : null;
+      }
+      candidateData.totalWorkingDays = computedTotalWorkingDays !== undefined ? computedTotalWorkingDays : (existing.totalWorkingDays ?? 0);
+      if (finalAssignedRecruiterIds.length > 0) {
+        candidateData.assignedRecruiterIds = finalAssignedRecruiterIds;
+        const firstRecId = finalAssignedRecruiterIds[0];
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(firstRecId);
+        if (isUuid) {
+          candidateData.ownerRecruiterId = firstRecId;
+        } else {
+          const recUser = await findFirestoreRecruiterByIdOrCode(firstRecId);
+          if (recUser?.id) candidateData.ownerRecruiterId = recUser.id;
+        }
+      }
+      let updatedTags = Array.isArray(candidateData.tags)
+        ? [...candidateData.tags]
+        : Array.isArray(existing.tags)
+          ? [...existing.tags]
+          : [];
+      updatedTags = updatedTags.filter((t: string) =>
+        !t.startsWith('client:') &&
+        !t.startsWith('clientId:') &&
+        !t.startsWith('selectionDate:') &&
+        !t.startsWith('actualJoiningStatus:') &&
+        !t.startsWith('lastWorkingDate:') &&
+        !t.startsWith('totalWorkingDays:') &&
+        !t.startsWith('assignedRecruiters:') &&
+        !t.startsWith('assignedRecruiter:')
+      );
+      if (resolvedCanonicalClientName) updatedTags.push(`client:${resolvedCanonicalClientName}`);
+      if (candidateData.clientId) updatedTags.push(`clientId:${candidateData.clientId}`);
+      const effectiveSel = candidateData.selectionDate || existing.selectionDate;
+      if (effectiveSel) {
+        const sDateStr = effectiveSel instanceof Date ? effectiveSel.toISOString().split('T')[0] : String(effectiveSel).split('T')[0];
+        updatedTags.push(`selectionDate:${sDateStr}`);
+      }
+      if (candidateData.actualJoiningStatus) updatedTags.push(`actualJoiningStatus:${candidateData.actualJoiningStatus}`);
+      if (candidateData.lastWorkingDate) {
+        const lDateStr = candidateData.lastWorkingDate instanceof Date ? candidateData.lastWorkingDate.toISOString().split('T')[0] : String(candidateData.lastWorkingDate).split('T')[0];
+        updatedTags.push(`lastWorkingDate:${lDateStr}`);
+      }
+      if (computedTotalWorkingDays !== null && computedTotalWorkingDays !== undefined) updatedTags.push(`totalWorkingDays:${computedTotalWorkingDays}`);
+      if (finalAssignedRecruiterIds.length > 0) {
+        updatedTags.push(`assignedRecruiters:${finalAssignedRecruiterIds.join(',')}`);
+        for (const recId of finalAssignedRecruiterIds) updatedTags.push(`assignedRecruiter:${recId}`);
+      }
+      candidateData.tags = updatedTags;
+    }
+
+    const updated: any = useFirestore
+      ? await updateFirestoreCandidateAtomic({
+          existing,
+          candidateData,
+          emailPatch: data.email ? data.email.toLowerCase() : undefined,
+          nextStatus: nextStatus ?? undefined,
+          isSelectionWorkflow,
+          resolvedCanonicalClientName,
+          requestedClientId: clientId,
+          walkInWasRescheduled,
+          rescheduleReason,
+          walkInData: {
+            walkInStatus: data.walkInStatus,
+            walkInResponse: data.walkInResponse,
+            walkInDate: data.walkInDate,
+            walkInTime: data.walkInTime,
+            followUpAt: data.followUpAt,
+            followUpCompletedAt: data.followUpCompletedAt,
+          },
+          actorUserId: req.user?.userId || null,
+          actorRole: req.user?.role,
+          stageChangeNote: recruiterRemarks || remarks || null,
+          sourceActivity: (data as any).sourceActivity || 'MANUAL_UPDATE',
+        })
+      : await prisma.$transaction(async (tx) => {
       if (isSelectionWorkflow && resolvedCanonicalClientName) {
         let dbClient = await tx.client.findFirst({
           where: {
@@ -2379,11 +2623,15 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
       try {
         if (isOwnerChanged) {
           if (existing.ownerRecruiterId) {
-            const p = await prisma.user.findUnique({ where: { id: existing.ownerRecruiterId }, select: { fullName: true, email: true } });
+            const p = useFirestore
+              ? await findFirestoreUserById(existing.ownerRecruiterId)
+              : await prisma.user.findUnique({ where: { id: existing.ownerRecruiterId }, select: { fullName: true, email: true } });
             prevRecName = p?.fullName || p?.email || 'Unassigned';
           }
           if (updated.ownerRecruiterId) {
-            const n = await prisma.user.findUnique({ where: { id: updated.ownerRecruiterId }, select: { fullName: true, email: true } });
+            const n = useFirestore
+              ? await findFirestoreUserById(updated.ownerRecruiterId)
+              : await prisma.user.findUnique({ where: { id: updated.ownerRecruiterId }, select: { fullName: true, email: true } });
             nextRecName = n?.fullName || n?.email || 'Unassigned';
           }
         }
@@ -2442,17 +2690,20 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
       return;
     }
 
-    const recruiter = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        fullName: true,
-        recruiterId: true,
-        recruiterType: true,
-        teamLeaderId: true,
-        isActive: true,
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const recruiter: any = useFirestore
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            id: true,
+            fullName: true,
+            recruiterId: true,
+            recruiterType: true,
+            teamLeaderId: true,
+            isActive: true,
+          },
+        });
 
     if (!recruiter || !recruiter.isActive) {
       sendError(res, 'Recruiter account is inactive or unavailable.', 403);
@@ -2477,14 +2728,16 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
       return;
     }
 
-    const job = await prisma.job.findUnique({
-      where: { id: jobId },
-      select: {
-        id: true,
-        title: true,
-        status: true,
-      },
-    });
+    const job: any = useFirestore
+      ? await findFirestoreJobByIdOrCode(jobId)
+      : await prisma.job.findUnique({
+          where: { id: jobId },
+          select: {
+            id: true,
+            title: true,
+            status: true,
+          },
+        });
 
     if (!job) {
       sendError(res, 'Target job not found.', 404);
@@ -2517,16 +2770,20 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
     const dupCheck = await findDuplicateCandidate({ phone, email, targetJobId: jobId });
     const existingCandidate = dupCheck.matchedCandidate;
 
+    let hydratedExistingCandidate: any = null;
     if (
       existingCandidate &&
       existingCandidate.sourcingRecruiterName &&
       req.user?.role !== 'ADMIN' &&
       req.user?.role !== 'SUPER_ADMIN'
     ) {
-      const existingDbCandidate = await prisma.candidate.findUnique({
-        where: { id: existingCandidate.id },
-        select: { ownerRecruiterId: true, sourcingRecruiterId: true, teamLeaderId: true, resumeUrl: true },
-      });
+      const existingDbCandidate: any = useFirestore
+        ? await findFirestoreCandidateBasicByIdentifier(existingCandidate.id)
+        : await prisma.candidate.findUnique({
+            where: { id: existingCandidate.id },
+            select: { ownerRecruiterId: true, sourcingRecruiterId: true, teamLeaderId: true, resumeUrl: true },
+          });
+      hydratedExistingCandidate = existingDbCandidate;
       if (
         existingDbCandidate?.ownerRecruiterId &&
         existingDbCandidate.ownerRecruiterId !== recruiter.id
@@ -2537,15 +2794,17 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
     }
 
     if (existingCandidate) {
-      const existingApplication = await prisma.application.findUnique({
-        where: {
-          jobId_candidateId: {
-            jobId,
-            candidateId: existingCandidate.id,
-          },
-        },
-        select: { id: true, stage: true, status: true },
-      });
+      const existingApplication = useFirestore
+        ? await checkFirestoreDuplicateApplication(jobId, existingCandidate.id)
+        : await prisma.application.findUnique({
+            where: {
+              jobId_candidateId: {
+                jobId,
+                candidateId: existingCandidate.id,
+              },
+            },
+            select: { id: true, stage: true, status: true },
+          });
 
       if (existingApplication) {
         sendError(res, 'This candidate has already been submitted for the selected job.', 409);
@@ -2556,7 +2815,58 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
     const uploaded = req.file ? await uploadResumeFile(req.file, fullName) : null;
     const teamLeaderId = recruiter.teamLeaderId || (req.user?.role === 'TEAM_LEADER' ? recruiter.id : null);
 
-    const result = await prisma.$transaction(async (tx) => {
+    let fullExistingForUpdate: any = hydratedExistingCandidate;
+    if (useFirestore && existingCandidate && !fullExistingForUpdate) {
+      fullExistingForUpdate = await findFirestoreCandidateBasicByIdentifier(existingCandidate.id);
+    }
+
+    const result = useFirestore
+      ? await recruiterSubmitFirestoreCandidateAtomic({
+          existingCandidate: fullExistingForUpdate
+            ? { ...existingCandidate, ...fullExistingForUpdate }
+            : existingCandidate
+              ? { ...existingCandidate }
+              : null,
+          candidatePayload: {
+            name: fullName,
+            fullName,
+            ...(!existingCandidate ? { email, phone, resumeUrl: uploaded?.fileUrl || '', tags: ['Recruiter Submission'], createdById: recruiter.id, sourcingRecruiterId: recruiter.id } : {}),
+            currentLocation: location,
+            location,
+            education: body.highestQualification || (body.education ? String(body.education) : undefined),
+            highestQualification: body.highestQualification || (body.education ? String(body.education) : undefined),
+            totalExperience: experienceYears,
+            relevantExperience,
+            experienceYears: Number.isFinite(experienceYears) ? experienceYears : 0,
+            currentCompany: body.currentCompany ? String(body.currentCompany) : undefined,
+            currentDesignation: body.currentDesignation ? String(body.currentDesignation) : undefined,
+            previousCompany: body.previousCompany ? String(body.previousCompany) : undefined,
+            noticePeriod,
+            noticePeriodDays: Number.isFinite(noticePeriodDays) ? noticePeriodDays : undefined,
+            currentSalary: currentCtc,
+            expectedSalary: expectedCtc,
+            currentCtc: Number.isFinite(currentCtc) ? currentCtc : undefined,
+            expectedCtc: Number.isFinite(expectedCtc) ? expectedCtc : undefined,
+            skills,
+            languages: languages.length ? languages : ['English', 'Hindi'],
+            ...(uploaded ? { resumeUrl: uploaded.fileUrl } : {}),
+            source: 'Recruiter Submission',
+            notes: recruiterRemarks || undefined,
+            feedback,
+            dateOfJoin,
+            status: 'Submitted',
+            teamLeaderId: existingCandidate?.teamLeaderId || teamLeaderId,
+            ownerRecruiterId: recruiter.id,
+          },
+          recruiter,
+          teamLeaderId,
+          job,
+          recruiterRemarks,
+          feedback,
+          uploadedUrl: uploaded?.fileUrl || null,
+          actorRole: req.user?.role,
+        })
+      : await prisma.$transaction(async (tx) => {
       let candidate;
 
       if (existingCandidate) {
@@ -2760,26 +3070,31 @@ export const getCandidateTimeline = async (req: Request, res: Response, next: Ne
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { candidateCode: identifier },
-        ],
-      },
-      select: { id: true, candidateCode: true, fullName: true, status: true },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [
+              { id: identifier },
+              { candidateCode: identifier },
+            ],
+          },
+          select: { id: true, candidateCode: true, fullName: true, status: true },
+        });
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
       return;
     }
 
-    const timelines = await prisma.candidateTimeline.findMany({
-      where: { candidateId: candidate.id },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    const timelines = useFirestore
+      ? await getFirestoreCandidateTimelines(candidate.id)
+      : await prisma.candidateTimeline.findMany({
+          where: { candidateId: candidate.id },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        });
 
     sendSuccess(res, {
       candidateId: candidate.id,
@@ -2866,23 +3181,25 @@ export const getCandidateChanges = async (req: Request, res: Response, next: Nex
     const sinceDate = sinceQuery ? new Date(sinceQuery) : new Date(Date.now() - 60 * 1000);
     const validSince = Number.isNaN(sinceDate.getTime()) ? new Date(Date.now() - 60 * 1000) : sinceDate;
 
-    const changes = await prisma.candidate.findMany({
-      where: {
-        updatedAt: { gte: validSince },
-      },
-      select: {
-        id: true,
-        candidateCode: true,
-        name: true,
-        fullName: true,
-        status: true,
-        pipelineStage: true,
-        operationalStatus: true,
-        updatedAt: true,
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 200,
-    });
+    const changes = shouldReadFromFirestore('candidates')
+      ? await getFirestoreCandidateChangesSince(validSince)
+      : await prisma.candidate.findMany({
+          where: {
+            updatedAt: { gte: validSince },
+          },
+          select: {
+            id: true,
+            candidateCode: true,
+            name: true,
+            fullName: true,
+            status: true,
+            pipelineStage: true,
+            operationalStatus: true,
+            updatedAt: true,
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 200,
+        });
 
     sendSuccess(
       res,
@@ -2940,24 +3257,29 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [{ id: identifier }, { candidateCode: identifier }],
-      },
-      include: {
-        ownerRecruiter: { select: { id: true, fullName: true, email: true } },
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [{ id: identifier }, { candidateCode: identifier }],
+          },
+          include: {
+            ownerRecruiter: { select: { id: true, fullName: true, email: true } },
+          },
+        });
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
       return;
     }
 
-    const job = await prisma.job.findUnique({
-      where: { id: jobId },
-      select: { id: true, jobCode: true, title: true, department: true, location: true, client: { select: { companyName: true } } },
-    });
+    const job: any = useFirestore
+      ? await findFirestoreJobByIdOrCode(jobId)
+      : await prisma.job.findUnique({
+          where: { id: jobId },
+          select: { id: true, jobCode: true, title: true, department: true, location: true, client: { select: { companyName: true } } },
+        });
 
     if (!job) {
       sendError(res, 'Job not found', 404);
@@ -2968,55 +3290,71 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
     const userRole = req.user?.role || 'ADMIN';
     const userEmail = req.user?.email || 'User';
 
-    let application = await prisma.application.findUnique({
-      where: {
-        jobId_candidateId: {
-          jobId: job.id,
-          candidateId: candidate.id,
-        },
-      },
-    });
-
+    let application: any = null;
     let isNewApplication = false;
 
-    if (application) {
-      const updatedNotes = notes
-        ? [...((Array.isArray(application.internalNotes) ? (application.internalNotes as any[]) : [])), { text: notes, by: userEmail, at: new Date().toISOString() }]
-        : application.internalNotes;
-
-      application = await prisma.application.update({
-        where: { id: application.id },
-        data: {
-          stage: (stage as any) || application.stage,
-          status: status || application.status,
-          internalNotes: updatedNotes as any,
-        },
+    if (useFirestore) {
+      const assigned = await assignFirestoreJobToSingleCandidate({
+        candidate,
+        job,
+        stage,
+        status,
+        notes,
+        currentUserId: currentUserId || null,
+        userRole,
+        userEmail,
       });
+      application = assigned.application;
+      isNewApplication = assigned.isNewApplication;
     } else {
-      isNewApplication = true;
-      const applicationCode = await generateApplicationCode(prisma);
-      const recruiterId = candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null);
-      const teamLeaderId = candidate.teamLeaderId || null;
-
-      application = await prisma.application.create({
-        data: {
-          applicationCode,
-          jobId: job.id,
-          candidateId: candidate.id,
-          recruiterId,
-          teamLeaderId,
-          stage: (stage as any) || 'APPLIED',
-          status: status || 'Submitted',
-          internalNotes: notes ? [{ text: notes, by: userEmail, at: new Date().toISOString() }] : [],
+      application = await prisma.application.findUnique({
+        where: {
+          jobId_candidateId: {
+            jobId: job.id,
+            candidateId: candidate.id,
+          },
         },
       });
-    }
 
-    if (candidate.status === 'New') {
-      await prisma.candidate.update({
-        where: { id: candidate.id },
-        data: { status: 'Submitted' },
-      });
+      if (application) {
+        const updatedNotes = notes
+          ? [...((Array.isArray(application.internalNotes) ? (application.internalNotes as any[]) : [])), { text: notes, by: userEmail, at: new Date().toISOString() }]
+          : application.internalNotes;
+
+        application = await prisma.application.update({
+          where: { id: application.id },
+          data: {
+            stage: (stage as any) || application.stage,
+            status: status || application.status,
+            internalNotes: updatedNotes as any,
+          },
+        });
+      } else {
+        isNewApplication = true;
+        const applicationCode = await generateApplicationCode(prisma);
+        const recruiterId = candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null);
+        const teamLeaderId = candidate.teamLeaderId || null;
+
+        application = await prisma.application.create({
+          data: {
+            applicationCode,
+            jobId: job.id,
+            candidateId: candidate.id,
+            recruiterId,
+            teamLeaderId,
+            stage: (stage as any) || 'APPLIED',
+            status: status || 'Submitted',
+            internalNotes: notes ? [{ text: notes, by: userEmail, at: new Date().toISOString() }] : [],
+          },
+        });
+      }
+
+      if (candidate.status === 'New') {
+        await prisma.candidate.update({
+          where: { id: candidate.id },
+          data: { status: 'Submitted' },
+        });
+      }
     }
 
     try {
@@ -3034,13 +3372,13 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
     } catch {}
 
     try {
-      await prisma.candidateActivity.create({
-        data: {
+      if (useFirestore) {
+        await addFirestoreCandidateActivity({
           candidateId: candidate.id,
           jobId: job.id,
           applicationId: application.id,
           userId: currentUserId || null,
-          recruiterId: candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null),
+          recruiterId: candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId || null : null),
           action: 'JOB_ASSIGNED',
           notes: 'Assigned to job: ' + job.title,
           metadata: {
@@ -3051,8 +3389,28 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
             isNewApplication,
             assignedBy: userEmail,
           },
-        },
-      });
+        });
+      } else {
+        await prisma.candidateActivity.create({
+          data: {
+            candidateId: candidate.id,
+            jobId: job.id,
+            applicationId: application.id,
+            userId: currentUserId || null,
+            recruiterId: candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null),
+            action: 'JOB_ASSIGNED',
+            notes: 'Assigned to job: ' + job.title,
+            metadata: {
+              jobId: job.id,
+              jobTitle: job.title,
+              jobCode: job.jobCode,
+              applicationCode: application.applicationCode,
+              isNewApplication,
+              assignedBy: userEmail,
+            },
+          },
+        });
+      }
     } catch {}
 
     try {
@@ -3105,10 +3463,13 @@ export const bulkAssignJobToCandidates = async (req: Request, res: Response, nex
       return;
     }
 
-    const job = await prisma.job.findUnique({
-      where: { id: jobId },
-      select: { id: true, jobCode: true, title: true, department: true },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const job: any = useFirestore
+      ? await findFirestoreJobByIdOrCode(jobId)
+      : await prisma.job.findUnique({
+          where: { id: jobId },
+          select: { id: true, jobCode: true, title: true, department: true },
+        });
 
     if (!job) {
       sendError(res, 'Job not found', 404);
@@ -3119,22 +3480,24 @@ export const bulkAssignJobToCandidates = async (req: Request, res: Response, nex
     const userRole = req.user?.role || 'ADMIN';
     const userEmail = req.user?.email || 'User';
 
-    const candidates = await prisma.candidate.findMany({
-      where: {
-        OR: [
-          { id: { in: candidateIds } },
-          { candidateCode: { in: candidateIds } },
-        ],
-      },
-      select: {
-        id: true,
-        candidateCode: true,
-        fullName: true,
-        status: true,
-        ownerRecruiterId: true,
-        teamLeaderId: true,
-      },
-    });
+    const candidates: any[] = useFirestore
+      ? await findFirestoreCandidatesByIdentifiers(candidateIds.map(String))
+      : await prisma.candidate.findMany({
+          where: {
+            OR: [
+              { id: { in: candidateIds } },
+              { candidateCode: { in: candidateIds } },
+            ],
+          },
+          select: {
+            id: true,
+            candidateCode: true,
+            fullName: true,
+            status: true,
+            ownerRecruiterId: true,
+            teamLeaderId: true,
+          },
+        });
 
     let assignedCount = 0;
     let updatedCount = 0;
@@ -3150,92 +3513,144 @@ export const bulkAssignJobToCandidates = async (req: Request, res: Response, nex
           }
         }
 
-        const existingApp = await prisma.application.findUnique({
-          where: {
-            jobId_candidateId: {
-              jobId: job.id,
-              candidateId: cand.id,
-            },
-          },
-        });
-
-        if (existingApp) {
-          if (stage || status || notes) {
-            const updatedNotes = notes
-              ? [...((Array.isArray(existingApp.internalNotes) ? (existingApp.internalNotes as any[]) : [])), { text: notes, by: userEmail, at: new Date().toISOString() }]
-              : existingApp.internalNotes;
-
-            await prisma.application.update({
-              where: { id: existingApp.id },
-              data: {
-                stage: (stage as any) || existingApp.stage,
-                status: status || existingApp.status,
-                internalNotes: updatedNotes as any,
-              },
-            });
-          }
-          updatedCount++;
-        } else {
-          const applicationCode = await generateApplicationCode(prisma);
-          const recruiterId = cand.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null);
-          const teamLeaderId = cand.teamLeaderId || null;
-
-          const newApp = await prisma.application.create({
-            data: {
-              applicationCode,
-              jobId: job.id,
-              candidateId: cand.id,
-              recruiterId,
-              teamLeaderId,
-              stage: (stage as any) || 'APPLIED',
-              status: status || 'Submitted',
-              internalNotes: notes ? [{ text: notes, by: userEmail, at: new Date().toISOString() }] : [],
-            },
+        if (useFirestore) {
+          const { application: assignedApp, isNewApplication } = await assignFirestoreJobToSingleCandidate({
+            candidate: cand,
+            job,
+            stage,
+            status,
+            notes,
+            currentUserId: currentUserId || null,
+            userRole,
+            userEmail,
           });
 
-          if (cand.status === 'New') {
-            await prisma.candidate.update({
-              where: { id: cand.id },
-              data: { status: 'Submitted' },
-            });
-          }
+          if (!isNewApplication) {
+            updatedCount++;
+          } else {
+            try {
+              await logCandidateTimeline({
+                candidateId: cand.id,
+                applicationId: assignedApp.id,
+                userId: currentUserId || null,
+                userName: userEmail,
+                userRole: userRole,
+                action: 'Job Assigned',
+                previousStatus: cand.status,
+                newStatus: cand.status === 'New' ? 'Submitted' : cand.status,
+                remarks: 'Assigned to job "' + job.title + '" (' + (job.jobCode || job.id) + ')' + (notes ? ' - ' + notes : ''),
+              });
+            } catch {}
 
-          try {
-            await logCandidateTimeline({
-              candidateId: cand.id,
-              applicationId: newApp.id,
-              userId: currentUserId || null,
-              userName: userEmail,
-              userRole: userRole,
-              action: 'Job Assigned',
-              previousStatus: cand.status,
-              newStatus: cand.status === 'New' ? 'Submitted' : cand.status,
-              remarks: 'Assigned to job "' + job.title + '" (' + (job.jobCode || job.id) + ')' + (notes ? ' - ' + notes : ''),
-            });
-          } catch {}
-
-          try {
-            await prisma.candidateActivity.create({
-              data: {
+            try {
+              await addFirestoreCandidateActivity({
                 candidateId: cand.id,
                 jobId: job.id,
-                applicationId: newApp.id,
+                applicationId: assignedApp.id,
                 userId: currentUserId || null,
-                recruiterId: cand.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null),
+                recruiterId: cand.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId || null : null),
                 action: 'JOB_ASSIGNED',
                 notes: 'Assigned to job: ' + job.title,
                 metadata: {
                   jobId: job.id,
                   jobTitle: job.title,
                   jobCode: job.jobCode,
-                  applicationCode: newApp.applicationCode,
+                  applicationCode: assignedApp.applicationCode,
                   assignedBy: userEmail,
                 },
+              });
+            } catch {}
+
+            assignedCount++;
+          }
+        } else {
+          const existingApp = await prisma.application.findUnique({
+            where: {
+              jobId_candidateId: {
+                jobId: job.id,
+                candidateId: cand.id,
+              },
+            },
+          });
+
+          if (existingApp) {
+            if (stage || status || notes) {
+              const updatedNotes = notes
+                ? [...((Array.isArray(existingApp.internalNotes) ? (existingApp.internalNotes as any[]) : [])), { text: notes, by: userEmail, at: new Date().toISOString() }]
+                : existingApp.internalNotes;
+
+              await prisma.application.update({
+                where: { id: existingApp.id },
+                data: {
+                  stage: (stage as any) || existingApp.stage,
+                  status: status || existingApp.status,
+                  internalNotes: updatedNotes as any,
+                },
+              });
+            }
+            updatedCount++;
+          } else {
+            const applicationCode = await generateApplicationCode(prisma);
+            const recruiterId = cand.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null);
+            const teamLeaderId = cand.teamLeaderId || null;
+
+            const newApp = await prisma.application.create({
+              data: {
+                applicationCode,
+                jobId: job.id,
+                candidateId: cand.id,
+                recruiterId,
+                teamLeaderId,
+                stage: (stage as any) || 'APPLIED',
+                status: status || 'Submitted',
+                internalNotes: notes ? [{ text: notes, by: userEmail, at: new Date().toISOString() }] : [],
               },
             });
-          } catch {}
 
-          assignedCount++;
+            if (cand.status === 'New') {
+              await prisma.candidate.update({
+                where: { id: cand.id },
+                data: { status: 'Submitted' },
+              });
+            }
+
+            try {
+              await logCandidateTimeline({
+                candidateId: cand.id,
+                applicationId: newApp.id,
+                userId: currentUserId || null,
+                userName: userEmail,
+                userRole: userRole,
+                action: 'Job Assigned',
+                previousStatus: cand.status,
+                newStatus: cand.status === 'New' ? 'Submitted' : cand.status,
+                remarks: 'Assigned to job "' + job.title + '" (' + (job.jobCode || job.id) + ')' + (notes ? ' - ' + notes : ''),
+              });
+            } catch {}
+
+            try {
+              await prisma.candidateActivity.create({
+                data: {
+                  candidateId: cand.id,
+                  jobId: job.id,
+                  applicationId: newApp.id,
+                  userId: currentUserId || null,
+                  recruiterId: cand.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null),
+                  action: 'JOB_ASSIGNED',
+                  notes: 'Assigned to job: ' + job.title,
+                  metadata: {
+                    jobId: job.id,
+                    jobTitle: job.title,
+                    jobCode: job.jobCode,
+                    applicationCode: newApp.applicationCode,
+                    assignedBy: userEmail,
+                  },
+                },
+              });
+            } catch {}
+
+            assignedCount++;
+          }
         }
       } catch (err: any) {
         errors.push({ candidateId: cand.id, error: err.message || 'Failed to assign' });

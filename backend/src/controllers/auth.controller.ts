@@ -6,6 +6,20 @@ import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { config } from '../config';
 import { sendDynamicEmail } from '../services/email.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreUserByEmail,
+  findFirestoreUserById,
+  createFirestoreUser,
+  updateFirestoreUser,
+  deleteFirestoreUserRefreshTokens,
+} from '../repositories/firestoreAuthRepository';
+import {
+  createFirestoreModelDoc,
+  toDateOrNull,
+} from '../repositories/firestoreCoreRepository';
+
+const useFirestoreAuth = () => shouldReadFromFirestore('auth');
 
 const registerSchema = z.object({
   email: z.string().email(),
@@ -56,10 +70,12 @@ export const register = async (req: Request, res: Response, next: NextFunction):
     const data = registerSchema.parse(req.body);
 
     const email = data.email.trim().toLowerCase();
-    const existingUser = await prisma.user.findUnique({
-      where: { email },
-      select: { id: true },
-    });
+    const existingUser = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(email)
+      : await prisma.user.findUnique({
+          where: { email },
+          select: { id: true },
+        });
 
     if (existingUser) {
       res.status(409).json({ success: false, message: 'User with this email already exists' });
@@ -69,25 +85,42 @@ export const register = async (req: Request, res: Response, next: NextFunction):
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(data.password, salt);
 
-    const newUser = await prisma.user.create({
-      data: {
-        email,
-        passwordHash,
-        fullName: data.fullName.trim(),
-        role: 'CANDIDATE',
-        phone: data.phone,
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        createdAt: true,
-      },
-    });
+    const newUser = useFirestoreAuth()
+      ? await createFirestoreUser({
+          email,
+          passwordHash,
+          fullName: data.fullName.trim(),
+          role: 'CANDIDATE',
+          phone: data.phone || null,
+          isActive: true,
+          isEmailVerified: false,
+          mfaEnabled: false,
+          mustSetPassword: false,
+          failedLoginAttempts: 0,
+          permissions: [],
+        })
+      : await prisma.user.create({
+          data: {
+            email,
+            passwordHash,
+            fullName: data.fullName.trim(),
+            role: 'CANDIDATE',
+            phone: data.phone,
+          },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            role: true,
+            phone: true,
+            createdAt: true,
+          },
+        });
 
-    const mfaSetupToken = buildMfaPendingToken(newUser, 'SETUP_REQUIRED');
+    const mfaSetupToken = buildMfaPendingToken(
+      { id: String(newUser.id), email: String(newUser.email), role: String(newUser.role) },
+      'SETUP_REQUIRED'
+    );
 
     res.status(201).json({
       success: true,
@@ -129,27 +162,29 @@ export const login = async (req: Request, res: Response, next: NextFunction): Pr
     const data = loginSchema.parse(req.body);
     const email = data.email.trim().toLowerCase();
 
-    const user = await prisma.user.findUnique({
-      where: { email },
-      select: {
-        id: true,
-        email: true,
-        passwordHash: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        avatarUrl: true,
-        recruiterId: true,
-        recruiterType: true,
-        mustSetPassword: true,
-        lastLoginAt: true,
-        isActive: true,
-        mfaSecret: true,
-        mfaEnabled: true,
-        permissions: true,
-        subAdminId: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(email)
+      : await prisma.user.findUnique({
+          where: { email },
+          select: {
+            id: true,
+            email: true,
+            passwordHash: true,
+            fullName: true,
+            role: true,
+            phone: true,
+            avatarUrl: true,
+            recruiterId: true,
+            recruiterType: true,
+            mustSetPassword: true,
+            lastLoginAt: true,
+            isActive: true,
+            mfaSecret: true,
+            mfaEnabled: true,
+            permissions: true,
+            subAdminId: true,
+          },
+        });
 
     if (!user) {
       console.warn(`[AUTH] Login failed: User not found for email="${email}"`);
@@ -171,13 +206,17 @@ export const login = async (req: Request, res: Response, next: NextFunction): Pr
       return;
     }
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        failedLoginAttempts: 0,
-        lockUntil: null,
-      },
-    });
+    if (useFirestoreAuth()) {
+      await updateFirestoreUser(user.id, { failedLoginAttempts: 0, lockUntil: null });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          failedLoginAttempts: 0,
+          lockUntil: null,
+        },
+      });
+    }
 
     const userData = {
       id: user.id,
@@ -196,7 +235,10 @@ export const login = async (req: Request, res: Response, next: NextFunction): Pr
     };
 
     if (!user.mfaEnabled) {
-      const mfaSetupToken = buildMfaPendingToken(user, 'SETUP_REQUIRED');
+      const mfaSetupToken = buildMfaPendingToken(
+        { id: String(user.id), email: String(user.email), role: String(user.role) },
+        'SETUP_REQUIRED'
+      );
 
       res.json({
         success: true,
@@ -213,7 +255,10 @@ export const login = async (req: Request, res: Response, next: NextFunction): Pr
       return;
     }
 
-    const mfaChallengeToken = buildMfaPendingToken(user, 'CHALLENGE_REQUIRED');
+    const mfaChallengeToken = buildMfaPendingToken(
+      { id: String(user.id), email: String(user.email), role: String(user.role) },
+      'CHALLENGE_REQUIRED'
+    );
 
     res.json({
       success: true,
@@ -253,18 +298,20 @@ export const validateSetupToken = async (
 
     const tokenHash = hashSetupToken(rawToken);
 
-    const user = await prisma.user.findUnique({
-      where: { email: rawEmail },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        mustSetPassword: true,
-        resetPasswordToken: true,
-        resetPasswordExpires: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(rawEmail)
+      : await prisma.user.findUnique({
+          where: { email: rawEmail },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            mustSetPassword: true,
+            resetPasswordToken: true,
+            resetPasswordExpires: true,
+            isActive: true,
+          },
+        });
 
     if (!user || !user.isActive) {
       res.status(404).json({
@@ -296,7 +343,8 @@ export const validateSetupToken = async (
       return;
     }
 
-    if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
+    const setupExpiresAt = toDateOrNull(user.resetPasswordExpires);
+    if (!setupExpiresAt || setupExpiresAt.getTime() < Date.now()) {
       res.status(400).json({
         success: false,
         status: 'expired',
@@ -331,21 +379,23 @@ export const setPassword = async (
     const email = data.email.trim().toLowerCase();
     const tokenHash = hashSetupToken(data.token);
 
-    const user = await prisma.user.findUnique({
-      where: { email },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        recruiterId: true,
-        recruiterType: true,
-        mustSetPassword: true,
-        resetPasswordToken: true,
-        resetPasswordExpires: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(email)
+      : await prisma.user.findUnique({
+          where: { email },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            role: true,
+            recruiterId: true,
+            recruiterType: true,
+            mustSetPassword: true,
+            resetPasswordToken: true,
+            resetPasswordExpires: true,
+            isActive: true,
+          },
+        });
 
     if (!user || !user.isActive) {
       res.status(404).json({ success: false, message: 'Account not found or inactive' });
@@ -361,10 +411,11 @@ export const setPassword = async (
       return;
     }
 
+    const setupExp = toDateOrNull(user.resetPasswordExpires);
     if (
       !user.resetPasswordToken ||
-      !user.resetPasswordExpires ||
-      user.resetPasswordExpires.getTime() < Date.now() ||
+      !setupExp ||
+      setupExp.getTime() < Date.now() ||
       user.resetPasswordToken !== tokenHash
     ) {
       res.status(400).json({
@@ -377,32 +428,54 @@ export const setPassword = async (
 
     const passwordHash = await bcrypt.hash(data.password, 12);
 
-    // Revoke any previous refresh tokens
-    await prisma.refreshToken.deleteMany({
-      where: { userId: user.id },
-    }).catch(() => {});
-
-    const updatedUser = await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    let updatedUser: any;
+    if (useFirestoreAuth()) {
+      await deleteFirestoreUserRefreshTokens(user.id).catch(() => {});
+      const updated = await updateFirestoreUser(user.id, {
         passwordHash,
         mustSetPassword: false,
         resetPasswordToken: null,
         resetPasswordExpires: null,
         failedLoginAttempts: 0,
         lockUntil: null,
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        avatarUrl: true,
-        recruiterId: true,
-        mustSetPassword: true,
-      },
-    });
+      });
+      updatedUser = {
+        id: updated.id,
+        email: updated.email,
+        fullName: updated.fullName,
+        role: updated.role,
+        phone: updated.phone,
+        avatarUrl: updated.avatarUrl,
+        recruiterId: updated.recruiterId,
+        mustSetPassword: updated.mustSetPassword,
+      };
+    } else {
+      await prisma.refreshToken.deleteMany({
+        where: { userId: user.id },
+      }).catch(() => {});
+
+      updatedUser = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          mustSetPassword: false,
+          resetPasswordToken: null,
+          resetPasswordExpires: null,
+          failedLoginAttempts: 0,
+          lockUntil: null,
+        },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          phone: true,
+          avatarUrl: true,
+          recruiterId: true,
+          mustSetPassword: true,
+        },
+      });
+    }
 
     res.json({
       success: true,
@@ -430,17 +503,19 @@ export const changeMyPassword = async (
 
     const data = changePasswordSchema.parse(req.body);
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        role: true,
-        passwordHash: true,
-        isActive: true,
-        mustSetPassword: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            passwordHash: true,
+            isActive: true,
+            mustSetPassword: true,
+          },
+        });
 
     if (!user || !user.isActive) {
       res.status(401).json({ success: false, message: 'Account is inactive or unavailable' });
@@ -496,17 +571,29 @@ export const changeMyPassword = async (
 
     const passwordHash = await bcrypt.hash(data.newPassword, 12);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreAuth()) {
+      await deleteFirestoreUserRefreshTokens(user.id).catch(() => {});
+      await updateFirestoreUser(user.id, {
         passwordHash,
         mustSetPassword: false,
         resetPasswordToken: null,
         resetPasswordExpires: null,
         failedLoginAttempts: 0,
         lockUntil: null,
-      },
-    });
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          mustSetPassword: false,
+          resetPasswordToken: null,
+          resetPasswordExpires: null,
+          failedLoginAttempts: 0,
+          lockUntil: null,
+        },
+      });
+    }
 
     res.json({
       success: true,
@@ -526,23 +613,44 @@ export const getMe = async (req: Request, res: Response, next: NextFunction): Pr
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        avatarUrl: true,
-        recruiterId: true,
-        mustSetPassword: true,
-        lastLoginAt: true,
-        createdAt: true,
-        permissions: true,
-        subAdminId: true,
-      },
-    });
+    let user: any;
+    if (useFirestoreAuth()) {
+      const rawUser = await findFirestoreUserById(userId);
+      user = rawUser
+        ? {
+            id: rawUser.id,
+            email: rawUser.email,
+            fullName: rawUser.fullName,
+            role: rawUser.role,
+            phone: rawUser.phone,
+            avatarUrl: rawUser.avatarUrl,
+            recruiterId: rawUser.recruiterId,
+            mustSetPassword: rawUser.mustSetPassword,
+            lastLoginAt: rawUser.lastLoginAt,
+            createdAt: rawUser.createdAt,
+            permissions: rawUser.permissions || [],
+            subAdminId: rawUser.subAdminId || null,
+          }
+        : null;
+    } else {
+      user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          phone: true,
+          avatarUrl: true,
+          recruiterId: true,
+          mustSetPassword: true,
+          lastLoginAt: true,
+          createdAt: true,
+          permissions: true,
+          subAdminId: true,
+        },
+      });
+    }
 
     if (!user) {
       res.status(404).json({ success: false, message: 'User not found' });
@@ -564,10 +672,12 @@ export const keepAlive = async (req: Request, res: Response, next: NextFunction)
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, email: true, role: true, isActive: true },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: { id: true, email: true, role: true, isActive: true },
+        });
 
     if (!user || !user.isActive) {
       res.status(401).json({ success: false, message: 'Session inactive' });
@@ -608,15 +718,17 @@ export const forgotPassword = async (
 
     const genericMsg = 'If this email is registered, a 6-digit verification code has been sent.';
 
-    const user = await prisma.user.findUnique({
-      where: { email: rawEmail },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(rawEmail)
+      : await prisma.user.findUnique({
+          where: { email: rawEmail },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            isActive: true,
+          },
+        });
 
     if (!user || user.isActive === false) {
       res.json({ success: true, message: genericMsg });
@@ -634,13 +746,20 @@ export const forgotPassword = async (
       sentAt: Date.now(),
     };
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreAuth()) {
+      await updateFirestoreUser(user.id, {
         resetPasswordToken: JSON.stringify(payload),
-        resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
-      },
-    });
+        resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          resetPasswordToken: JSON.stringify(payload),
+          resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
+        },
+      });
+    }
 
     // Send email using centralized sender and Sky Blue OTP template
     try {
@@ -689,17 +808,19 @@ export const resendForgotPasswordOtp = async (
 
     const genericMsg = 'If this email is registered, a new 6-digit verification code has been sent.';
 
-    const user = await prisma.user.findUnique({
-      where: { email: rawEmail },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        resetPasswordToken: true,
-        resetPasswordExpires: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(rawEmail)
+      : await prisma.user.findUnique({
+          where: { email: rawEmail },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            resetPasswordToken: true,
+            resetPasswordExpires: true,
+            isActive: true,
+          },
+        });
 
     if (!user || user.isActive === false) {
       res.json({ success: true, message: genericMsg });
@@ -732,13 +853,20 @@ export const resendForgotPasswordOtp = async (
       sentAt: Date.now(),
     };
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreAuth()) {
+      await updateFirestoreUser(user.id, {
         resetPasswordToken: JSON.stringify(payload),
-        resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
-      },
-    });
+        resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          resetPasswordToken: JSON.stringify(payload),
+          resetPasswordExpires: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
+        },
+      });
+    }
 
     try {
       await sendDynamicEmail({
@@ -786,16 +914,18 @@ export const verifyForgotPasswordOtp = async (
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { email: rawEmail },
-      select: {
-        id: true,
-        email: true,
-        resetPasswordToken: true,
-        resetPasswordExpires: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(rawEmail)
+      : await prisma.user.findUnique({
+          where: { email: rawEmail },
+          select: {
+            id: true,
+            email: true,
+            resetPasswordToken: true,
+            resetPasswordExpires: true,
+            isActive: true,
+          },
+        });
 
     if (!user || user.isActive === false || !user.resetPasswordToken) {
       res.status(400).json({
@@ -806,11 +936,16 @@ export const verifyForgotPasswordOtp = async (
     }
 
     // Check expiration
-    if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { resetPasswordToken: null, resetPasswordExpires: null },
-      });
+    const otpExpiresAt = toDateOrNull(user.resetPasswordExpires);
+    if (!otpExpiresAt || otpExpiresAt.getTime() < Date.now()) {
+      if (useFirestoreAuth()) {
+        await updateFirestoreUser(user.id, { resetPasswordToken: null, resetPasswordExpires: null });
+      } else {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { resetPasswordToken: null, resetPasswordExpires: null },
+        });
+      }
       res.status(400).json({
         success: false,
         message: 'This verification code has expired. Please request a new one.',
@@ -839,10 +974,14 @@ export const verifyForgotPasswordOtp = async (
       const newAttempts = (parsed.attempts || 0) + 1;
       if (newAttempts >= 5) {
         // Burn OTP on 5 failed attempts
-        await prisma.user.update({
-          where: { id: user.id },
-          data: { resetPasswordToken: null, resetPasswordExpires: null },
-        });
+        if (useFirestoreAuth()) {
+          await updateFirestoreUser(user.id, { resetPasswordToken: null, resetPasswordExpires: null });
+        } else {
+          await prisma.user.update({
+            where: { id: user.id },
+            data: { resetPasswordToken: null, resetPasswordExpires: null },
+          });
+        }
         res.status(400).json({
           success: false,
           message: 'Too many incorrect attempts. This code has been invalidated. Please request a new one.',
@@ -850,12 +989,18 @@ export const verifyForgotPasswordOtp = async (
         return;
       }
 
-      await prisma.user.update({
-        where: { id: user.id },
-        data: {
+      if (useFirestoreAuth()) {
+        await updateFirestoreUser(user.id, {
           resetPasswordToken: JSON.stringify({ ...parsed, attempts: newAttempts }),
-        },
-      });
+        });
+      } else {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            resetPasswordToken: JSON.stringify({ ...parsed, attempts: newAttempts }),
+          },
+        });
+      }
 
       res.status(400).json({
         success: false,
@@ -868,16 +1013,26 @@ export const verifyForgotPasswordOtp = async (
     const resetToken = crypto.randomBytes(32).toString('hex');
     const resetTokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreAuth()) {
+      await updateFirestoreUser(user.id, {
         resetPasswordToken: JSON.stringify({
           type: 'RESET_SESSION',
           hash: resetTokenHash,
         }),
-        resetPasswordExpires: new Date(Date.now() + 15 * 60 * 1000), // 15 minutes
-      },
-    });
+        resetPasswordExpires: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          resetPasswordToken: JSON.stringify({
+            type: 'RESET_SESSION',
+            hash: resetTokenHash,
+          }),
+          resetPasswordExpires: new Date(Date.now() + 15 * 60 * 1000), // 15 minutes
+        },
+      });
+    }
 
     res.json({
       success: true,
@@ -929,17 +1084,19 @@ export const resetPasswordWithOtpToken = async (
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { email: rawEmail },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        resetPasswordToken: true,
-        resetPasswordExpires: true,
-        isActive: true,
-      },
-    });
+    const user = useFirestoreAuth()
+      ? await findFirestoreUserByEmail(rawEmail)
+      : await prisma.user.findUnique({
+          where: { email: rawEmail },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            resetPasswordToken: true,
+            resetPasswordExpires: true,
+            isActive: true,
+          },
+        });
 
     if (!user || user.isActive === false || !user.resetPasswordToken) {
       res.status(400).json({
@@ -949,11 +1106,16 @@ export const resetPasswordWithOtpToken = async (
       return;
     }
 
-    if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { resetPasswordToken: null, resetPasswordExpires: null },
-      });
+    const sessionExpiresAt = toDateOrNull(user.resetPasswordExpires);
+    if (!sessionExpiresAt || sessionExpiresAt.getTime() < Date.now()) {
+      if (useFirestoreAuth()) {
+        await updateFirestoreUser(user.id, { resetPasswordToken: null, resetPasswordExpires: null });
+      } else {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { resetPasswordToken: null, resetPasswordExpires: null },
+        });
+      }
       res.status(400).json({
         success: false,
         message: 'Your password reset session has expired. Please verify your email again.',
@@ -987,22 +1149,19 @@ export const resetPasswordWithOtpToken = async (
     const salt = await bcrypt.genSalt(12);
     const passwordHash = await bcrypt.hash(newPassword, salt);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
+    if (useFirestoreAuth()) {
+      await deleteFirestoreUserRefreshTokens(user.id).catch(() => {});
+      await updateFirestoreUser(user.id, {
         passwordHash,
         mustSetPassword: false,
         resetPasswordToken: null,
         resetPasswordExpires: null,
         failedLoginAttempts: 0,
         lockUntil: null,
-      },
-    });
+      });
 
-    // Record audit log (sanitized)
-    try {
-      await prisma.auditLog.create({
-        data: {
+      try {
+        await createFirestoreModelDoc('auditLog', {
           userId: user.id,
           action: 'PASSWORD_RESET',
           module: 'AUTH',
@@ -1013,9 +1172,39 @@ export const resetPasswordWithOtpToken = async (
             method: 'EMAIL_OTP',
             email: user.email,
           },
+        });
+      } catch {}
+    } else {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          mustSetPassword: false,
+          resetPasswordToken: null,
+          resetPasswordExpires: null,
+          failedLoginAttempts: 0,
+          lockUntil: null,
         },
       });
-    } catch {}
+
+      // Record audit log (sanitized)
+      try {
+        await prisma.auditLog.create({
+          data: {
+            userId: user.id,
+            action: 'PASSWORD_RESET',
+            module: 'AUTH',
+            entity: 'USER',
+            entityId: user.id,
+            ipAddress: req.ip || '',
+            newValue: {
+              method: 'EMAIL_OTP',
+              email: user.email,
+            },
+          },
+        });
+      } catch {}
+    }
 
     res.json({
       success: true,

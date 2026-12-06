@@ -12,6 +12,14 @@ import { cache } from '../utils/cache';
 import { sendSuccess, sendError } from '../utils/response';
 import { logAudit } from '../services/audit.service';
 import { config } from '../config';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreEmailTemplateByIdOrKey,
+  getOrCreateFirestoreEmailTemplateByKey,
+  listAndSeedFirestoreEmailTemplates,
+  listFirestoreEmailLogs,
+  updateFirestoreEmailTemplate,
+} from '../repositories/firestoreOperationsRepository';
 
 const updateTemplateSchema = z.object({
   name: z.string().min(2).optional(),
@@ -27,35 +35,36 @@ export const getEmailTemplates = async (req: Request, res: Response, next: NextF
   try {
     const { category, search } = req.query;
 
-    let templates = await prisma.emailTemplate.findMany({
-      orderBy: [{ category: 'asc' }, { name: 'asc' }],
-    });
-
-    // Ensure every system default exists in DB.
-    // Previously defaults were seeded only when the table was completely empty,
-    // so a database that already contained candidate templates never received
-    // newer defaults such as RECRUITER_WELCOME.
     const defaultList = Object.values(DEFAULT_TEMPLATES);
+    let templates: any[];
 
-    if (defaultList.length > 0) {
-      await prisma.emailTemplate.createMany({
-        data: defaultList.map((dt) => ({
-          templateKey: dt.templateKey,
-          name: dt.name,
-          category: dt.category,
-          subject: dt.subject,
-          htmlBody: dt.htmlBody,
-          plainText: dt.plainText,
-          variables: dt.variables,
-          isActive: true,
-          isDefault: true,
-        })),
-        skipDuplicates: true,
-      });
-
+    if (shouldReadFromFirestore('emailTemplates')) {
+      templates = await listAndSeedFirestoreEmailTemplates(defaultList);
+    } else {
       templates = await prisma.emailTemplate.findMany({
         orderBy: [{ category: 'asc' }, { name: 'asc' }],
       });
+
+      if (defaultList.length > 0) {
+        await prisma.emailTemplate.createMany({
+          data: defaultList.map((dt) => ({
+            templateKey: dt.templateKey,
+            name: dt.name,
+            category: dt.category,
+            subject: dt.subject,
+            htmlBody: dt.htmlBody,
+            plainText: dt.plainText,
+            variables: dt.variables,
+            isActive: true,
+            isDefault: true,
+          })),
+          skipDuplicates: true,
+        });
+
+        templates = await prisma.emailTemplate.findMany({
+          orderBy: [{ category: 'asc' }, { name: 'asc' }],
+        });
+      }
     }
 
     // Filter in-memory if query params passed
@@ -84,26 +93,30 @@ export const getEmailTemplateByKey = async (req: Request, res: Response, next: N
   try {
     const { key } = req.params;
 
-    let template = await prisma.emailTemplate.findFirst({
-      where: { OR: [{ templateKey: key }, { id: key }] },
-    });
-
-    if (!template && DEFAULT_TEMPLATES[key]) {
-      const dt = DEFAULT_TEMPLATES[key];
-      template = await prisma.emailTemplate.create({
-        data: {
-          templateKey: dt.templateKey,
-          name: dt.name,
-          category: dt.category,
-          subject: dt.subject,
-          htmlBody: dt.htmlBody,
-          plainText: dt.plainText,
-          variables: dt.variables,
-          isActive: true,
-          isDefault: true,
-        },
-      });
-    }
+    const template: any = shouldReadFromFirestore('emailTemplates')
+      ? await getOrCreateFirestoreEmailTemplateByKey(key, DEFAULT_TEMPLATES[key])
+      : await (async () => {
+          let tpl = await prisma.emailTemplate.findFirst({
+            where: { OR: [{ templateKey: key }, { id: key }] },
+          });
+          if (!tpl && DEFAULT_TEMPLATES[key]) {
+            const dt = DEFAULT_TEMPLATES[key];
+            tpl = await prisma.emailTemplate.create({
+              data: {
+                templateKey: dt.templateKey,
+                name: dt.name,
+                category: dt.category,
+                subject: dt.subject,
+                htmlBody: dt.htmlBody,
+                plainText: dt.plainText,
+                variables: dt.variables,
+                isActive: true,
+                isDefault: true,
+              },
+            });
+          }
+          return tpl;
+        })();
 
     if (!template) {
       sendError(res, 'Email template not found', 404);
@@ -122,22 +135,30 @@ export const updateEmailTemplate = async (req: Request, res: Response, next: Nex
     const { id } = req.params;
     const data = updateTemplateSchema.parse(req.body);
 
-    const existing = await prisma.emailTemplate.findFirst({
-      where: { OR: [{ id }, { templateKey: id }] },
-    });
+    const useFirestore = shouldReadFromFirestore('emailTemplates');
+    const existing: any = useFirestore
+      ? await findFirestoreEmailTemplateByIdOrKey(id)
+      : await prisma.emailTemplate.findFirst({
+          where: { OR: [{ id }, { templateKey: id }] },
+        });
 
     if (!existing) {
       sendError(res, 'Template not found', 404);
       return;
     }
 
-    const updated = await prisma.emailTemplate.update({
-      where: { id: existing.id },
-      data: {
-        ...data,
-        updatedBy: req.user?.email || 'Admin',
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreEmailTemplate(existing.id, {
+          ...data,
+          updatedBy: req.user?.email || 'Admin',
+        })
+      : await prisma.emailTemplate.update({
+          where: { id: existing.id },
+          data: {
+            ...data,
+            updatedBy: req.user?.email || 'Admin',
+          },
+        });
 
     // Invalidate template in cache so NEXT email uses this new content immediately!
     cache.del(`email_tpl:${existing.templateKey}`);
@@ -163,9 +184,12 @@ export const resetEmailTemplateToDefault = async (req: Request, res: Response, n
   try {
     const { id } = req.params;
 
-    const existing = await prisma.emailTemplate.findFirst({
-      where: { OR: [{ id }, { templateKey: id }] },
-    });
+    const useFirestore = shouldReadFromFirestore('emailTemplates');
+    const existing: any = useFirestore
+      ? await findFirestoreEmailTemplateByIdOrKey(id)
+      : await prisma.emailTemplate.findFirst({
+          where: { OR: [{ id }, { templateKey: id }] },
+        });
 
     if (!existing) {
       sendError(res, 'Template not found', 404);
@@ -178,18 +202,28 @@ export const resetEmailTemplateToDefault = async (req: Request, res: Response, n
       return;
     }
 
-    const reset = await prisma.emailTemplate.update({
-      where: { id: existing.id },
-      data: {
-        name: defaultTpl.name,
-        subject: defaultTpl.subject,
-        htmlBody: defaultTpl.htmlBody,
-        plainText: defaultTpl.plainText,
-        variables: defaultTpl.variables,
-        isActive: true,
-        updatedBy: req.user?.email || 'Admin',
-      },
-    });
+    const reset: any = useFirestore
+      ? await updateFirestoreEmailTemplate(existing.id, {
+          name: defaultTpl.name,
+          subject: defaultTpl.subject,
+          htmlBody: defaultTpl.htmlBody,
+          plainText: defaultTpl.plainText,
+          variables: defaultTpl.variables,
+          isActive: true,
+          updatedBy: req.user?.email || 'Admin',
+        })
+      : await prisma.emailTemplate.update({
+          where: { id: existing.id },
+          data: {
+            name: defaultTpl.name,
+            subject: defaultTpl.subject,
+            htmlBody: defaultTpl.htmlBody,
+            plainText: defaultTpl.plainText,
+            variables: defaultTpl.variables,
+            isActive: true,
+            updatedBy: req.user?.email || 'Admin',
+          },
+        });
 
     cache.del(`email_tpl:${existing.templateKey}`);
 
@@ -278,6 +312,26 @@ export const getEmailLogs = async (req: Request, res: Response, next: NextFuncti
 
     const pageNum = Math.max(1, parseInt(page as string, 10));
     const limitNum = Math.min(100, Math.max(1, parseInt(limit as string, 10)));
+
+    if (shouldReadFromFirestore('emailTemplates')) {
+      const { logs, total } = await listFirestoreEmailLogs({
+        recipient: recipient ? String(recipient) : undefined,
+        status: status ? String(status) : undefined,
+        pageNum,
+        limitNum,
+      });
+      sendSuccess(res, {
+        logs,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      });
+      return;
+    }
+
     const skip = (pageNum - 1) * limitNum;
 
     const where: any = {};

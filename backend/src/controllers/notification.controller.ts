@@ -2,6 +2,12 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  listFirestoreMyNotifications,
+  markAllFirestoreNotificationsRead,
+  markFirestoreNotificationRead,
+} from '../repositories/firestoreOperationsRepository';
 
 const listSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
@@ -21,6 +27,12 @@ export const getMyNotifications = async (
     }
 
     const { limit, unreadOnly } = listSchema.parse(req.query);
+
+    if (shouldReadFromFirestore('notifications')) {
+      const data = await listFirestoreMyNotifications(userId, limit, unreadOnly);
+      sendSuccess(res, data);
+      return;
+    }
 
     const [notifications, unreadCount] = await Promise.all([
       prisma.notification.findMany({
@@ -56,6 +68,16 @@ export const markNotificationRead = async (
       return;
     }
 
+    if (shouldReadFromFirestore('notifications')) {
+      const ok = await markFirestoreNotificationRead(id, userId);
+      if (!ok) {
+        sendError(res, 'Notification not found.', 404);
+        return;
+      }
+      sendSuccess(res, { notificationId: id }, 'Notification marked as read.');
+      return;
+    }
+
     const notification = await prisma.notification.findFirst({
       where: { id, userId },
       select: { id: true },
@@ -87,6 +109,12 @@ export const markAllNotificationsRead = async (
 
     if (!userId) {
       sendError(res, 'Authentication required.', 401);
+      return;
+    }
+
+    if (shouldReadFromFirestore('notifications')) {
+      const updatedCount = await markAllFirestoreNotificationsRead(userId);
+      sendSuccess(res, { updatedCount }, 'All notifications marked as read.');
       return;
     }
 

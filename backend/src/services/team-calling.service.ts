@@ -1,4 +1,6 @@
 import { prisma } from '../prisma/client';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { fetchFirestoreTeamCallingRaw } from '../repositories/firestoreOperationsRepository';
 import {
   OFFICIAL_10_PIPELINE_STATUSES,
   OfficialPipelineStatus,
@@ -129,98 +131,111 @@ export async function fetchTeamCallingSummary(options: SummaryQueryOptions = {})
     }
   }
 
-  // 1. Fetch active recruiters from Users table
-  const recruiterUsers = await prisma.user.findMany({
-    where: {
-      role: { in: ['RECRUITER', 'FREELANCE_RECRUITER', 'TEAM_LEADER', 'ADMIN', 'SUB_ADMIN'] },
-      isActive: true,
-      ...(filterRecruiterIds && filterRecruiterIds.length > 0 ? { id: { in: filterRecruiterIds } } : {}),
-    },
-    select: {
-      id: true,
-      recruiterId: true,
-      fullName: true,
-      email: true,
-      phone: true,
-      avatarUrl: true,
-    },
-    orderBy: { fullName: 'asc' },
-  });
+  const useFirestore = shouldReadFromFirestore('teamCalling');
 
-  const recruiterMap = new Map<string, typeof recruiterUsers[0]>();
-  for (const r of recruiterUsers) {
-    recruiterMap.set(r.id, r);
-  }
-
-  // 2. Fetch all candidates (scoped by location if requested)
-  const candidateWhere: any = {
-    isArchived: false,
-  };
-  if (locationFilter) {
-    candidateWhere.OR = [
-      { location: { contains: locationFilter, mode: 'insensitive' } },
-      { currentLocation: { contains: locationFilter, mode: 'insensitive' } },
-    ];
-  }
-
-  const candidates = await prisma.candidate.findMany({
-    where: candidateWhere,
-    select: {
-      id: true,
-      candidateCode: true,
-      fullName: true,
-      phone: true,
-      location: true,
-      status: true,
-      pipelineStage: true,
-      operationalStatus: true,
-      ownerRecruiterId: true,
-      assignedRecruiterIds: true,
-      lastCallAt: true,
-      lastCallOutcome: true,
-      callAttempts: true,
-      notes: true,
-      feedback: true,
-      followUpAt: true,
-      walkInDate: true,
-      selectionDate: true,
-      dateOfJoin: true,
-      updatedAt: true,
-      createdAt: true,
-    },
-  });
-
-  // 3. Find candidate IDs with qualifying updates in date range
-  // Definition: stage change in range OR logged call outcome in range OR candidate activity/remark in range
+  let recruiterUsers: any[];
+  let candidates: any[];
   const candidateIdsWithUpdate = new Set<string>();
+  const recruiterMap = new Map<string, any>();
 
-  if (fromDate || toDate) {
-    const dateRangeCondition: any = {};
-    if (fromDate) dateRangeCondition.gte = fromDate;
-    if (toDate) dateRangeCondition.lte = toDate;
-
-    // A. Stage transitions in range
-    const transitions = await prisma.candidateStageTransition.findMany({
-      where: { changedAt: dateRangeCondition },
-      select: { candidateId: true },
+  if (useFirestore) {
+    const raw = await fetchFirestoreTeamCallingRaw({
+      filterRecruiterIds,
+      locationFilter,
+      fromDate,
+      toDate,
     });
-    for (const t of transitions) candidateIdsWithUpdate.add(t.candidateId);
-
-    // B. Activities / Notes / Call logs in range
-    const activities = await prisma.candidateActivity.findMany({
-      where: { createdAt: dateRangeCondition },
-      select: { candidateId: true },
+    recruiterUsers = raw.recruiterUsers;
+    candidates = raw.candidates;
+    raw.candidateIdsWithUpdate.forEach((id) => candidateIdsWithUpdate.add(id));
+    for (const r of recruiterUsers) recruiterMap.set(r.id, r);
+  } else {
+    // 1. Fetch active recruiters from Users table
+    recruiterUsers = await prisma.user.findMany({
+      where: {
+        role: { in: ['RECRUITER', 'FREELANCE_RECRUITER', 'TEAM_LEADER', 'ADMIN', 'SUB_ADMIN'] },
+        isActive: true,
+        ...(filterRecruiterIds && filterRecruiterIds.length > 0 ? { id: { in: filterRecruiterIds } } : {}),
+      },
+      select: {
+        id: true,
+        recruiterId: true,
+        fullName: true,
+        email: true,
+        phone: true,
+        avatarUrl: true,
+      },
+      orderBy: { fullName: 'asc' },
     });
-    for (const a of activities) candidateIdsWithUpdate.add(a.candidateId);
 
-    // C. Direct lastCallAt in range
-    for (const c of candidates) {
-      if (c.lastCallAt) {
-        const callTime = new Date(c.lastCallAt).getTime();
-        const afterFrom = !fromDate || callTime >= fromDate.getTime();
-        const beforeTo = !toDate || callTime <= toDate.getTime();
-        if (afterFrom && beforeTo) {
-          candidateIdsWithUpdate.add(c.id);
+    for (const r of recruiterUsers) {
+      recruiterMap.set(r.id, r);
+    }
+
+    // 2. Fetch all candidates (scoped by location if requested)
+    const candidateWhere: any = {
+      isArchived: false,
+    };
+    if (locationFilter) {
+      candidateWhere.OR = [
+        { location: { contains: locationFilter, mode: 'insensitive' } },
+        { currentLocation: { contains: locationFilter, mode: 'insensitive' } },
+      ];
+    }
+
+    candidates = await prisma.candidate.findMany({
+      where: candidateWhere,
+      select: {
+        id: true,
+        candidateCode: true,
+        fullName: true,
+        phone: true,
+        location: true,
+        status: true,
+        pipelineStage: true,
+        operationalStatus: true,
+        ownerRecruiterId: true,
+        assignedRecruiterIds: true,
+        lastCallAt: true,
+        lastCallOutcome: true,
+        callAttempts: true,
+        notes: true,
+        feedback: true,
+        followUpAt: true,
+        walkInDate: true,
+        selectionDate: true,
+        dateOfJoin: true,
+        updatedAt: true,
+        createdAt: true,
+      },
+    });
+
+    // 3. Find candidate IDs with qualifying updates in date range
+    if (fromDate || toDate) {
+      const dateRangeCondition: any = {};
+      if (fromDate) dateRangeCondition.gte = fromDate;
+      if (toDate) dateRangeCondition.lte = toDate;
+
+      const transitions = await prisma.candidateStageTransition.findMany({
+        where: { changedAt: dateRangeCondition },
+        select: { candidateId: true },
+      });
+      for (const t of transitions) candidateIdsWithUpdate.add(t.candidateId);
+
+      const activities = await prisma.candidateActivity.findMany({
+        where: { createdAt: dateRangeCondition },
+        select: { candidateId: true },
+      });
+      for (const a of activities) candidateIdsWithUpdate.add(a.candidateId);
+
+      for (const c of candidates) {
+        if (c.lastCallAt) {
+          const callTime = new Date(c.lastCallAt).getTime();
+          const afterFrom = !fromDate || callTime >= fromDate.getTime();
+          const beforeTo = !toDate || callTime <= toDate.getTime();
+          if (afterFrom && beforeTo) {
+            candidateIdsWithUpdate.add(c.id);
+          }
         }
       }
     }

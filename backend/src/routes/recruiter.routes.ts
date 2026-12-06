@@ -21,6 +21,9 @@ import {
 } from '../controllers/recruiterPermission.controller';
 import { getRecruiterDashboard } from '../controllers/dashboard.controller';
 import { prisma } from '../prisma/client';
+import { requireFirestoreDb } from '../config/firebase';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 import {
   authenticateJwt,
   requireRoles,
@@ -48,16 +51,25 @@ const requireRecruiterSelfOrAdmin = async (
   }
 
   if (user.role === 'SUB_ADMIN') {
-    const isAssigned = await prisma.user.findFirst({
-      where: {
-        id: req.params.id,
-        OR: [
-          { subAdminId: user.userId },
-          { teamLeaderId: user.userId },
-        ],
-      },
-      select: { id: true },
-    });
+    let isAssigned: { id: string } | null = null;
+    if (shouldReadFromFirestore('recruiters')) {
+      const snap = await requireFirestoreDb().collection(FIRESTORE_COLLECTIONS.users).doc(req.params.id).get();
+      const row = snap.data();
+      if (snap.exists && row && (row.subAdminId === user.userId || row.teamLeaderId === user.userId)) {
+        isAssigned = { id: snap.id };
+      }
+    } else {
+      isAssigned = await prisma.user.findFirst({
+        where: {
+          id: req.params.id,
+          OR: [
+            { subAdminId: user.userId },
+            { teamLeaderId: user.userId },
+          ],
+        },
+        select: { id: true },
+      });
+    }
 
     if (isAssigned) {
       next();
@@ -80,13 +92,22 @@ const requireRecruiterSelfOrAdmin = async (
   }
 
   if (user.role === 'TEAM_LEADER') {
-    const isMemberOfPod = await prisma.user.findFirst({
-      where: {
-        id: req.params.id,
-        teamLeaderId: user.userId,
-      },
-      select: { id: true },
-    });
+    let isMemberOfPod: { id: string } | null = null;
+    if (shouldReadFromFirestore('recruiters')) {
+      const snap = await requireFirestoreDb().collection(FIRESTORE_COLLECTIONS.users).doc(req.params.id).get();
+      const row = snap.data();
+      if (snap.exists && row && row.teamLeaderId === user.userId) {
+        isMemberOfPod = { id: snap.id };
+      }
+    } else {
+      isMemberOfPod = await prisma.user.findFirst({
+        where: {
+          id: req.params.id,
+          teamLeaderId: user.userId,
+        },
+        select: { id: true },
+      });
+    }
 
     if (isMemberOfPod) {
       next();

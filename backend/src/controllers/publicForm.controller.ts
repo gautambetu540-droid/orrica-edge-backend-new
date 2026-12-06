@@ -6,6 +6,13 @@ import {
   sendEmployerRequirementEmails,
   RESPONSE_TIME_TEXT,
 } from '../services/formEmail.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  createFirestoreContactInquiryRecord,
+  createFirestoreEmployerRequirementRecord,
+  updateFirestoreContactInquiryEmailStatus,
+  updateFirestoreEmployerRequirementEmailStatus,
+} from '../repositories/firestoreOperationsRepository';
 
 /**
  * Valid Indian and international phone format:
@@ -234,20 +241,24 @@ export const submitPublicContactInquiry = async (
     }
 
     // 5. Database persistence (Save first with PENDING email status)
+    const useFirestore = shouldReadFromFirestore('publicForms');
     let inquiryRecord: any;
     try {
-      inquiryRecord = await prisma.contactInquiry.create({
-        data: {
-          fullName: data.fullName,
-          email: data.email,
-          phone: data.phone,
-          category: data.category,
-          subject: data.subject || null,
-          message: data.message,
-          source: data.source || null,
-          emailStatus: 'PENDING',
-        },
-      });
+      const payload = {
+        fullName: data.fullName,
+        email: data.email,
+        phone: data.phone,
+        category: data.category,
+        subject: data.subject || null,
+        message: data.message,
+        source: data.source || null,
+        emailStatus: 'PENDING',
+      };
+      inquiryRecord = useFirestore
+        ? await createFirestoreContactInquiryRecord(payload)
+        : await prisma.contactInquiry.create({
+            data: payload,
+          });
     } catch (dbErr: any) {
       console.error('[DB SAVE FAILED - CONTACT INQUIRY]:', dbErr.message);
       res.status(500).json({
@@ -285,13 +296,17 @@ export const submitPublicContactInquiry = async (
 
     // 7. Update database record with final email delivery status
     try {
-      await prisma.contactInquiry.update({
-        where: { id: inquiryRecord.id },
-        data: {
-          emailStatus,
-          emailError,
-        },
-      });
+      if (useFirestore) {
+        await updateFirestoreContactInquiryEmailStatus(inquiryRecord.id, emailStatus, emailError);
+      } else {
+        await prisma.contactInquiry.update({
+          where: { id: inquiryRecord.id },
+          data: {
+            emailStatus,
+            emailError,
+          },
+        });
+      }
     } catch (updateErr: any) {
       console.warn('[DB STATUS UPDATE WARNING]:', updateErr.message);
     }
@@ -379,25 +394,29 @@ export const submitPublicEmployerRequirement = async (
     }
 
     // 5. Database persistence (Save first with PENDING email status)
+    const useFirestore = shouldReadFromFirestore('publicForms');
     let requirementRecord: any;
     try {
-      requirementRecord = await prisma.employerRequirement.create({
-        data: {
-          fullName: data.fullName,
-          companyName: data.companyName,
-          workEmail: data.workEmail,
-          phone: data.phone,
-          jobTitle: data.jobTitle,
-          openings: data.openings,
-          location: data.location || null,
-          workMode: data.workMode || null,
-          jobType: data.jobType || null,
-          targetExperience: data.targetExperience || null,
-          additionalDetails: data.additionalDetails || null,
-          source: data.source || null,
-          emailStatus: 'PENDING',
-        },
-      });
+      const payload = {
+        fullName: data.fullName,
+        companyName: data.companyName,
+        workEmail: data.workEmail,
+        phone: data.phone,
+        jobTitle: data.jobTitle,
+        openings: data.openings,
+        location: data.location || null,
+        workMode: data.workMode || null,
+        jobType: data.jobType || null,
+        targetExperience: data.targetExperience || null,
+        additionalDetails: data.additionalDetails || null,
+        source: data.source || null,
+        emailStatus: 'PENDING',
+      };
+      requirementRecord = useFirestore
+        ? await createFirestoreEmployerRequirementRecord(payload)
+        : await prisma.employerRequirement.create({
+            data: payload,
+          });
     } catch (dbErr: any) {
       console.error('[DB SAVE FAILED - EMPLOYER REQUIREMENT]:', dbErr.message);
       res.status(500).json({
@@ -439,13 +458,17 @@ export const submitPublicEmployerRequirement = async (
 
     // 7. Update database record with final email delivery status
     try {
-      await prisma.employerRequirement.update({
-        where: { id: requirementRecord.id },
-        data: {
-          emailStatus,
-          emailError,
-        },
-      });
+      if (useFirestore) {
+        await updateFirestoreEmployerRequirementEmailStatus(requirementRecord.id, emailStatus, emailError);
+      } else {
+        await prisma.employerRequirement.update({
+          where: { id: requirementRecord.id },
+          data: {
+            emailStatus,
+            emailError,
+          },
+        });
+      }
     } catch (updateErr: any) {
       console.warn('[DB STATUS UPDATE WARNING]:', updateErr.message);
     }

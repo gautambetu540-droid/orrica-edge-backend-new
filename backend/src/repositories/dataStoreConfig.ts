@@ -16,7 +16,14 @@ export type DataDomain =
   | 'universalForms'
   | 'notifications'
   | 'emailTemplates'
-  | 'auditLogs';
+  | 'auditLogs'
+  | 'recruiters'
+  | 'teamLeader'
+  | 'search'
+  | 'seo'
+  | 'subAdmin'
+  | 'teamCalling'
+  | 'adminPortal';
 
 export interface DataStoreStatus {
   mode: DataStoreMode;
@@ -44,11 +51,18 @@ const VALID_DOMAINS: ReadonlySet<string> = new Set([
   'notifications',
   'emailTemplates',
   'auditLogs',
+  'recruiters',
+  'teamLeader',
+  'search',
+  'seo',
+  'subAdmin',
+  'teamCalling',
+  'adminPortal',
 ]);
 
 /**
  * Resolves the active datastore routing mode.
- * Defaults strictly to "postgres" until Phase 2-4 parity testing and explicit cutover sign-off.
+ * Defaults strictly to "postgres" until final approved cutover.
  */
 export const getDataStoreStatus = (): DataStoreStatus => {
   const rawMode = (process.env.DATA_STORE_MODE || 'postgres').trim().toLowerCase();
@@ -66,6 +80,8 @@ export const getDataStoreStatus = (): DataStoreStatus => {
     dualWriteEnabled: mode === 'dual' || mode === 'firestore',
   };
 };
+
+export const isFirestoreRuntime = (): boolean => getDataStoreStatus().mode === 'firestore';
 
 export const shouldReadFromFirestore = (domain: DataDomain): boolean => {
   const status = getDataStoreStatus();

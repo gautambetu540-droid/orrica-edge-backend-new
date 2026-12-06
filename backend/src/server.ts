@@ -9,9 +9,12 @@ import {
   initializeFirebase,
   getFirebaseStatus,
   verifyFirebaseConnection,
+  requireFirestoreDb,
 } from './config/firebase';
 import { errorHandler } from './middlewares/error.middleware';
 import { prisma } from './prisma/client';
+import { isFirestoreRuntime } from './repositories/dataStoreConfig';
+import { FIRESTORE_COLLECTIONS } from './migration/firestoreSchema';
 
 // Routes
 import authRoutes from './routes/auth.routes';
@@ -135,35 +138,48 @@ app.get(['/health/live', '/api/health/live'], (_req, res) => {
 
 app.get(['/health', '/api/health', '/health/ready', '/api/health/ready'], async (req, res) => {
   const start = Date.now();
+  const firestoreOnly = isFirestoreRuntime();
   let dbStatus: 'connected' | 'disconnected' = 'disconnected';
   let dbLatencyMs: number | null = null;
   let dbError: string | null = null;
 
-  try {
-    await Promise.race([
-      prisma.$queryRawUnsafe('SELECT 1'),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Database ping timed out')), 3000)),
-    ]);
-    dbStatus = 'connected';
-    dbLatencyMs = Date.now() - start;
-  } catch (err: any) {
-    dbStatus = 'disconnected';
-    dbError = config.nodeEnv === 'production' ? 'Database connection check failed' : err?.message || 'Database error';
+  if (firestoreOnly) {
+    initializeFirebase();
+    const probe = await verifyFirebaseConnection(3000);
+    dbStatus = probe.ok ? 'connected' : 'disconnected';
+    dbLatencyMs = probe.latencyMs;
+    if (!probe.ok) {
+      dbError = config.nodeEnv === 'production' ? 'Firestore connection check failed' : probe.error || 'Firestore error';
+    }
+  } else {
+    try {
+      await Promise.race([
+        prisma.$queryRawUnsafe('SELECT 1'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Database ping timed out')), 3000)),
+      ]);
+      dbStatus = 'connected';
+      dbLatencyMs = Date.now() - start;
+    } catch (err: any) {
+      dbStatus = 'disconnected';
+      dbError = config.nodeEnv === 'production' ? 'Database connection check failed' : err?.message || 'Database error';
+    }
   }
 
   const isHealthy = dbStatus === 'connected';
   const statusCode = isHealthy ? 200 : 503;
   const firebaseStatus = getFirebaseStatus();
   const shouldProbeFirebase = String(req.query.probeFirebase || '').toLowerCase() === 'true';
-  const firebaseProbe = shouldProbeFirebase ? await verifyFirebaseConnection(3000) : null;
+  const firebaseProbe = !firestoreOnly && shouldProbeFirebase ? await verifyFirebaseConnection(3000) : null;
 
   res.status(statusCode).json({
     status: isHealthy ? 'ok' : 'degraded',
     service: 'Orrica Edge ATS API Server',
+    dataStoreMode: firestoreOnly ? 'firestore' : 'postgres',
     timestamp: new Date().toISOString(),
     environment: config.nodeEnv,
     uptime: process.uptime(),
     database: {
+      engine: firestoreOnly ? 'firestore' : 'postgresql',
       status: dbStatus,
       latencyMs: dbLatencyMs,
       ...(dbError ? { error: dbError } : {}),
@@ -252,6 +268,23 @@ app.use(errorHandler);
 // This only changes the exact legacy company name and keeps all client IDs/relations intact.
 const repairLegacyClientNames = async () => {
   try {
+    if (isFirestoreRuntime()) {
+      const db = requireFirestoreDb();
+      const snap = await db
+        .collection(FIRESTORE_COLLECTIONS.clients)
+        .where('companyName', '==', 'Legacy DynamoDB')
+        .get();
+      if (!snap.empty) {
+        const batch = db.batch();
+        for (const doc of snap.docs) {
+          batch.update(doc.ref, { companyName: 'Orrica Edge', updatedAt: new Date().toISOString() });
+        }
+        await batch.commit();
+        console.log(`[DATA REPAIR] Renamed ${snap.size} legacy Firestore client record(s) to Orrica Edge.`);
+      }
+      return;
+    }
+
     const result = await prisma.client.updateMany({
       where: { companyName: 'Legacy DynamoDB' },
       data: { companyName: 'Orrica Edge' },
@@ -293,16 +326,23 @@ const validateEmailConfig = () => {
 // Server Startup & Graceful Shutdown
 const startServer = async () => {
   try {
-    await ensureDatabaseSchema();
+    const firestoreOnly = isFirestoreRuntime();
+    const firebaseApp = initializeFirebase({ required: firestoreOnly });
+
+    if (!firestoreOnly) {
+      await ensureDatabaseSchema();
+    } else {
+      console.log('[STARTUP] DATA_STORE_MODE=firestore active; skipping PostgreSQL DDL bootstrap.');
+    }
+
     await repairLegacyClientNames();
     await ensureDefaultUniversalForm();
     validateEmailConfig();
 
-    const firebaseApp = initializeFirebase();
     if (firebaseApp) {
       const fbStatus = getFirebaseStatus();
       console.log(
-        `[FIREBASE] Admin SDK initialized securely | Project: ${fbStatus.projectId} | Source: ${fbStatus.source} | Account: ${fbStatus.clientEmailMasked || 'emulator'}`
+        `[FIREBASE] Admin SDK initialized securely | Project: ${fbStatus.projectId} | Source: ${fbStatus.source} | Account: ${fbStatus.clientEmailMasked || 'emulator'} | Mode: ${firestoreOnly ? 'firestore-only' : 'postgres-primary'}`
       );
     } else {
       console.log(

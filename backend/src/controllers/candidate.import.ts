@@ -7,6 +7,13 @@ import { normalizeIndianPhone } from '../utils/phone';
 import { generateCandidateCodesBatch } from '../utils/codeGenerators';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreUserById } from '../repositories/firestoreAuthRepository';
+import { findFirestoreRecruiterByIdOrCode } from '../repositories/firestoreRecruiterOperationsRepository';
+import {
+  findFirestoreExistingCandidatesForImport,
+  insertFirestoreImportedCandidatesBatch,
+} from '../repositories/firestoreCandidateRepository';
 
 /**
  * Clean and sanitize string against CSV/Formula injection
@@ -409,27 +416,33 @@ export const bulkImportCandidates = async (
       targetRecruiterId = String(req.body.assignedRecruiterId).trim() || null;
     }
 
+    const useFirestore = shouldReadFromFirestore('candidates');
+
     // Verify foreign keys against database to prevent Postgres constraint violations
     let validOwnerRecruiterId: string | null = null;
     if (targetRecruiterId) {
-      const rec = await prisma.user.findFirst({
-        where: {
-          OR: [
-            { id: targetRecruiterId },
-            { recruiterId: targetRecruiterId },
-          ],
-        },
-        select: { id: true },
-      });
+      const rec = useFirestore
+        ? await findFirestoreRecruiterByIdOrCode(targetRecruiterId)
+        : await prisma.user.findFirst({
+          where: {
+            OR: [
+              { id: targetRecruiterId },
+              { recruiterId: targetRecruiterId },
+            ],
+          },
+          select: { id: true },
+        });
       validOwnerRecruiterId = rec?.id || null;
     }
 
     let validCreatedById: string | null = null;
     if (currentUserId) {
-      const usr = await prisma.user.findUnique({
-        where: { id: currentUserId },
-        select: { id: true },
-      });
+      const usr = useFirestore
+        ? await findFirestoreUserById(currentUserId)
+        : await prisma.user.findUnique({
+          where: { id: currentUserId },
+          select: { id: true },
+        });
       validCreatedById = usr?.id || null;
     }
 
@@ -714,25 +727,30 @@ export const bulkImportCandidates = async (
     }
 
     // 4. Second pass: Query existing candidates to detect duplicates in DB
-    const existingDbCandidates = await prisma.candidate.findMany({
-      where: {
-        OR: [
-          { phone: { in: Array.from(candidatePhonesForDbCheck) } },
-          ...(candidateEmailsForDbCheck.size > 0
-            ? [{ email: { in: Array.from(candidateEmailsForDbCheck) } }]
-            : []),
-        ],
-      },
-      select: {
-        id: true,
-        candidateCode: true,
-        phone: true,
-        email: true,
-        fullName: true,
-        name: true,
-        isArchived: true,
-      },
-    });
+    const existingDbCandidates = useFirestore
+      ? await findFirestoreExistingCandidatesForImport(
+        Array.from(candidatePhonesForDbCheck),
+        Array.from(candidateEmailsForDbCheck)
+      )
+      : await prisma.candidate.findMany({
+        where: {
+          OR: [
+            { phone: { in: Array.from(candidatePhonesForDbCheck) } },
+            ...(candidateEmailsForDbCheck.size > 0
+              ? [{ email: { in: Array.from(candidateEmailsForDbCheck) } }]
+              : []),
+          ],
+        },
+        select: {
+          id: true,
+          candidateCode: true,
+          phone: true,
+          email: true,
+          fullName: true,
+          name: true,
+          isArchived: true,
+        },
+      });
 
     const phoneToCandidateMap = new Map<string, any>();
     const emailToCandidateMap = new Map<string, any>();
@@ -831,47 +849,58 @@ export const bulkImportCandidates = async (
     const CHUNK_SIZE = 20;
 
     if (validRowsToInsert.length > 0) {
-      const candidateCodes = await generateCandidateCodesBatch(validRowsToInsert.length);
-
-      for (let i = 0; i < validRowsToInsert.length; i += CHUNK_SIZE) {
-        const chunk = validRowsToInsert.slice(i, i + CHUNK_SIZE);
-        const codesChunk = candidateCodes.slice(i, i + CHUNK_SIZE);
-
-        const chunkResult = await prisma.$transaction(
-          async (tx) => {
-            const batchInserted: { id: string; candidateCode: string }[] = [];
-            for (let j = 0; j < chunk.length; j++) {
-              const rowItem = chunk[j];
-              const code = codesChunk[j];
-              const dataToInsert = rowItem.data;
-
-              const tagsWithRecruiter = validOwnerRecruiterId
-                ? Array.from(new Set([...dataToInsert.tags, `assignedRecruiter:${validOwnerRecruiterId}`]))
-                : dataToInsert.tags;
-
-              const created = await tx.candidate.create({
-                data: {
-                  ...dataToInsert,
-                  candidateCode: code,
-                  tags: tagsWithRecruiter,
-                  source: dataToInsert.source || 'Bulk Import',
-                },
-                select: { id: true, candidateCode: true },
-              });
-
-              batchInserted.push({ id: created.id, candidateCode: created.candidateCode });
-            }
-            return batchInserted;
-          },
-          {
-            maxWait: 15000,
-            timeout: 60000,
-          }
-        );
-
-        for (const item of chunkResult) {
+      if (useFirestore) {
+        const items = await insertFirestoreImportedCandidatesBatch({
+          rows: validRowsToInsert.map((r) => r.data),
+          validOwnerRecruiterId,
+        });
+        for (const item of items) {
           insertedCodes.push(item.candidateCode);
           insertedItems.push(item);
+        }
+      } else {
+        const candidateCodes = await generateCandidateCodesBatch(validRowsToInsert.length);
+
+        for (let i = 0; i < validRowsToInsert.length; i += CHUNK_SIZE) {
+          const chunk = validRowsToInsert.slice(i, i + CHUNK_SIZE);
+          const codesChunk = candidateCodes.slice(i, i + CHUNK_SIZE);
+
+          const chunkResult = await prisma.$transaction(
+            async (tx) => {
+              const batchInserted: { id: string; candidateCode: string }[] = [];
+              for (let j = 0; j < chunk.length; j++) {
+                const rowItem = chunk[j];
+                const code = codesChunk[j];
+                const dataToInsert = rowItem.data;
+
+                const tagsWithRecruiter = validOwnerRecruiterId
+                  ? Array.from(new Set([...dataToInsert.tags, `assignedRecruiter:${validOwnerRecruiterId}`]))
+                  : dataToInsert.tags;
+
+                const created = await tx.candidate.create({
+                  data: {
+                    ...dataToInsert,
+                    candidateCode: code,
+                    tags: tagsWithRecruiter,
+                    source: dataToInsert.source || 'Bulk Import',
+                  },
+                  select: { id: true, candidateCode: true },
+                });
+
+                batchInserted.push({ id: created.id, candidateCode: created.candidateCode });
+              }
+              return batchInserted;
+            },
+            {
+              maxWait: 15000,
+              timeout: 60000,
+            }
+          );
+
+          for (const item of chunkResult) {
+            insertedCodes.push(item.candidateCode);
+            insertedItems.push(item);
+          }
         }
       }
 
@@ -912,7 +941,7 @@ export const bulkImportCandidates = async (
           ownerRecruiterId: validOwnerRecruiterId,
         },
       });
-    } catch {}
+    } catch { }
 
     sendSuccess(
       res,
@@ -936,4 +965,4 @@ export const bulkImportCandidates = async (
     next(err);
   }
 };
-
+

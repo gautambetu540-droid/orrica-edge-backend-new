@@ -4,6 +4,14 @@ import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  canTLAccessFirestoreApplication,
+  executeFirestoreTLDecision,
+  findFirestoreApplicationWithCandidateAndJob,
+  listFirestorePendingApprovals,
+  listFirestoreTeamMembers,
+} from '../repositories/firestoreRecruitmentRepository';
 
 export const CANONICAL_SEND_BACK_REASONS = [
   'Experience mismatch',
@@ -41,6 +49,10 @@ const canTLAccessApplication = async (
   userRole: string,
   applicationId: string
 ) => {
+  if (shouldReadFromFirestore('teamLeader')) {
+    return canTLAccessFirestoreApplication(userId, userRole, applicationId);
+  }
+
   if (userRole === 'ADMIN' || userRole === 'SUPER_ADMIN') {
     return true;
   }
@@ -88,6 +100,34 @@ export const getPendingApprovals = async (
 
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
+
+    if (shouldReadFromFirestore('teamLeader')) {
+      const { applications, total } = await listFirestorePendingApprovals({
+        user,
+        search: search ? String(search) : undefined,
+        jobId: jobId ? String(jobId) : undefined,
+        pageNum,
+        limitNum,
+      });
+
+      sendSuccess(res, {
+        items: applications,
+        applications,
+        total,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum) || 1,
+        },
+        filters: {
+          jobId: jobId ? String(jobId) : null,
+          search: search ? String(search) : null,
+        },
+      });
+      return;
+    }
+
     const skip = (pageNum - 1) * limitNum;
 
     const andFilters: any[] = [
@@ -247,13 +287,16 @@ export const approveApplication = async (
       return;
     }
 
-    const application = await prisma.application.findUnique({
-      where: { id },
-      include: {
-        candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
-        job: { select: { id: true, title: true, jobCode: true } },
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('teamLeader');
+    const application: any = useFirestore
+      ? await findFirestoreApplicationWithCandidateAndJob(id)
+      : await prisma.application.findUnique({
+          where: { id },
+          include: {
+            candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
+            job: { select: { id: true, title: true, jobCode: true } },
+          },
+        });
 
     if (!application) {
       sendError(res, 'Application not found', 404);
@@ -263,45 +306,52 @@ export const approveApplication = async (
     const remarks = body.remarks || 'Approved for client technical round.';
     const previousStatus = application.status || application.stage;
 
-    const updatedApp = await prisma.$transaction(async (tx) => {
-      // 1. Update Application
-      const updated = await tx.application.update({
-        where: { id },
-        data: {
-          reviewStatus: 'TL_APPROVED',
-          status: 'Shortlisted',
-          stage: 'SHORTLISTED',
-          teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
-        },
-      });
+    const updatedApp: any = useFirestore
+      ? await executeFirestoreTLDecision({
+          decision: 'APPROVE',
+          application,
+          user,
+          remarks,
+        })
+      : await prisma.$transaction(async (tx) => {
+          // 1. Update Application
+          const updated = await tx.application.update({
+            where: { id },
+            data: {
+              reviewStatus: 'TL_APPROVED',
+              status: 'Shortlisted',
+              stage: 'SHORTLISTED',
+              teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
+            },
+          });
 
-      // 2. Update Candidate Status
-      await tx.candidate.update({
-        where: { id: application.candidateId },
-        data: {
-          status: 'Shortlisted',
-          ...(user.role === 'TEAM_LEADER' && !application.teamLeaderId
-            ? { teamLeaderId: user.userId }
-            : {}),
-        },
-      });
+          // 2. Update Candidate Status
+          await tx.candidate.update({
+            where: { id: application.candidateId },
+            data: {
+              status: 'Shortlisted',
+              ...(user.role === 'TEAM_LEADER' && !application.teamLeaderId
+                ? { teamLeaderId: user.userId }
+                : {}),
+            },
+          });
 
-      // 3. Create Audit Timeline record
-      await logCandidateTimeline({
-        candidateId: application.candidateId,
-        applicationId: application.id,
-        userId: user.userId,
-        userName: user.email,
-        userRole: user.role,
-        action: 'TL Approved',
-        previousStatus,
-        newStatus: 'Shortlisted',
-        remarks,
-        client: tx,
-      });
+          // 3. Create Audit Timeline record
+          await logCandidateTimeline({
+            candidateId: application.candidateId,
+            applicationId: application.id,
+            userId: user.userId,
+            userName: user.email,
+            userRole: user.role,
+            action: 'TL Approved',
+            previousStatus,
+            newStatus: 'Shortlisted',
+            remarks,
+            client: tx,
+          });
 
-      return updated;
-    });
+          return updated;
+        });
 
     await logAudit({
       req,
@@ -346,13 +396,16 @@ export const sendBackApplication = async (
       return;
     }
 
-    const application = await prisma.application.findUnique({
-      where: { id },
-      include: {
-        candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
-        job: { select: { id: true, title: true, jobCode: true } },
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('teamLeader');
+    const application: any = useFirestore
+      ? await findFirestoreApplicationWithCandidateAndJob(id)
+      : await prisma.application.findUnique({
+          where: { id },
+          include: {
+            candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
+            job: { select: { id: true, title: true, jobCode: true } },
+          },
+        });
 
     if (!application) {
       sendError(res, 'Application not found', 404);
@@ -362,44 +415,52 @@ export const sendBackApplication = async (
     const previousStatus = application.status || application.stage;
     const formattedRemarks = `Reason: ${reason}. Remarks: ${remarks}`;
 
-    const updatedApp = await prisma.$transaction(async (tx) => {
-      // 1. Update Application
-      const updated = await tx.application.update({
-        where: { id },
-        data: {
-          reviewStatus: 'TL_SENT_BACK',
-          sendBackReason: reason,
-          sendBackRemarks: remarks,
-          status: 'Screening',
-          stage: 'SCREENING',
-          teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
-        },
-      });
+    const updatedApp: any = useFirestore
+      ? await executeFirestoreTLDecision({
+          decision: 'SEND_BACK',
+          application,
+          user,
+          reason,
+          remarks,
+        })
+      : await prisma.$transaction(async (tx) => {
+          // 1. Update Application
+          const updated = await tx.application.update({
+            where: { id },
+            data: {
+              reviewStatus: 'TL_SENT_BACK',
+              sendBackReason: reason,
+              sendBackRemarks: remarks,
+              status: 'Screening',
+              stage: 'SCREENING',
+              teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
+            },
+          });
 
-      // 2. Update Candidate Status back to Screening
-      await tx.candidate.update({
-        where: { id: application.candidateId },
-        data: {
-          status: 'Screening',
-        },
-      });
+          // 2. Update Candidate Status back to Screening
+          await tx.candidate.update({
+            where: { id: application.candidateId },
+            data: {
+              status: 'Screening',
+            },
+          });
 
-      // 3. Create Audit Timeline record
-      await logCandidateTimeline({
-        candidateId: application.candidateId,
-        applicationId: application.id,
-        userId: user.userId,
-        userName: user.email,
-        userRole: user.role,
-        action: 'Sent Back by TL',
-        previousStatus,
-        newStatus: 'Screening',
-        remarks: formattedRemarks,
-        client: tx,
-      });
+          // 3. Create Audit Timeline record
+          await logCandidateTimeline({
+            candidateId: application.candidateId,
+            applicationId: application.id,
+            userId: user.userId,
+            userName: user.email,
+            userRole: user.role,
+            action: 'Sent Back by TL',
+            previousStatus,
+            newStatus: 'Screening',
+            remarks: formattedRemarks,
+            client: tx,
+          });
 
-      return updated;
-    });
+          return updated;
+        });
 
     await logAudit({
       req,
@@ -447,13 +508,16 @@ export const rejectApplication = async (
       return;
     }
 
-    const application = await prisma.application.findUnique({
-      where: { id },
-      include: {
-        candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
-        job: { select: { id: true, title: true, jobCode: true } },
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('teamLeader');
+    const application: any = useFirestore
+      ? await findFirestoreApplicationWithCandidateAndJob(id)
+      : await prisma.application.findUnique({
+          where: { id },
+          include: {
+            candidate: { select: { id: true, fullName: true, name: true, candidateCode: true } },
+            job: { select: { id: true, title: true, jobCode: true } },
+          },
+        });
 
     if (!application) {
       sendError(res, 'Application not found', 404);
@@ -463,43 +527,50 @@ export const rejectApplication = async (
     const previousStatus = application.status || application.stage;
     const rejectionRemarks = body.remarks || body.reason || 'Candidate rejected by Team Leader.';
 
-    const updatedApp = await prisma.$transaction(async (tx) => {
-      // 1. Update Application
-      const updated = await tx.application.update({
-        where: { id },
-        data: {
-          reviewStatus: 'TL_REJECTED',
-          status: 'Rejected',
-          stage: 'REJECTED',
-          rejectionReason: rejectionRemarks,
-          teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
-        },
-      });
+    const updatedApp: any = useFirestore
+      ? await executeFirestoreTLDecision({
+          decision: 'REJECT',
+          application,
+          user,
+          remarks: rejectionRemarks,
+        })
+      : await prisma.$transaction(async (tx) => {
+          // 1. Update Application
+          const updated = await tx.application.update({
+            where: { id },
+            data: {
+              reviewStatus: 'TL_REJECTED',
+              status: 'Rejected',
+              stage: 'REJECTED',
+              rejectionReason: rejectionRemarks,
+              teamLeaderId: user.role === 'TEAM_LEADER' ? user.userId : application.teamLeaderId,
+            },
+          });
 
-      // 2. Update Candidate Status
-      await tx.candidate.update({
-        where: { id: application.candidateId },
-        data: {
-          status: 'Rejected',
-        },
-      });
+          // 2. Update Candidate Status
+          await tx.candidate.update({
+            where: { id: application.candidateId },
+            data: {
+              status: 'Rejected',
+            },
+          });
 
-      // 3. Create Audit Timeline record
-      await logCandidateTimeline({
-        candidateId: application.candidateId,
-        applicationId: application.id,
-        userId: user.userId,
-        userName: user.email,
-        userRole: user.role,
-        action: 'Rejected by TL',
-        previousStatus,
-        newStatus: 'Rejected',
-        remarks: rejectionRemarks,
-        client: tx,
-      });
+          // 3. Create Audit Timeline record
+          await logCandidateTimeline({
+            candidateId: application.candidateId,
+            applicationId: application.id,
+            userId: user.userId,
+            userName: user.email,
+            userRole: user.role,
+            action: 'Rejected by TL',
+            previousStatus,
+            newStatus: 'Rejected',
+            remarks: rejectionRemarks,
+            client: tx,
+          });
 
-      return updated;
-    });
+          return updated;
+        });
 
     await logAudit({
       req,
@@ -532,6 +603,17 @@ export const getTeamMembers = async (
 ): Promise<void> => {
   try {
     const user = req.user!;
+
+    if (shouldReadFromFirestore('teamLeader')) {
+      const recruiters = await listFirestoreTeamMembers(user);
+      sendSuccess(res, {
+        teamMembers: recruiters,
+        members: recruiters,
+        count: recruiters.length,
+        total: recruiters.length,
+      });
+      return;
+    }
 
     const where: any = {
       role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },

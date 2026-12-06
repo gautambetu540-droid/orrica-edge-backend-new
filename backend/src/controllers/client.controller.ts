@@ -2,6 +2,10 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { listFirestoreClients, createFirestoreClient } from '../repositories/firestoreJobClientRepository';
+
+const useFirestoreClients = () => shouldReadFromFirestore('clients');
 
 const createClientSchema = z.object({
   companyName: z.string().trim().min(2, 'Company name must be at least 2 characters').max(160),
@@ -32,6 +36,12 @@ export const getClients = async (req: Request, res: Response, next: NextFunction
     const { all, search } = req.query;
     const userRole = req.user?.role;
     const canSeeAll = (userRole === 'SUPER_ADMIN' || userRole === 'ADMIN') && String(all).toLowerCase() === 'true';
+
+    if (useFirestoreClients()) {
+      const clients = await listFirestoreClients(canSeeAll, typeof search === 'string' ? search : undefined);
+      sendSuccess(res, { clients });
+      return;
+    }
 
     const where: any = {};
     if (!canSeeAll) {
@@ -98,6 +108,21 @@ export const getClients = async (req: Request, res: Response, next: NextFunction
 export const createClient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const parsed = createClientSchema.parse(req.body);
+
+    if (useFirestoreClients()) {
+      const formatted = await createFirestoreClient({
+        companyName: parsed.companyName,
+        companyLogo: parsed.companyLogo,
+        description: parsed.description,
+        industry: parsed.industry,
+        status: parsed.status,
+        contactPerson: parsed.contactPerson,
+        contactEmail: parsed.contactEmail,
+        contactPhone: parsed.contactPhone,
+      });
+      sendSuccess(res, { client: formatted }, 'Company created successfully', 201);
+      return;
+    }
 
     // Duplicate check: ensure no duplicate company entries (Requirement 2 & 4)
     const existing = await prisma.client.findFirst({

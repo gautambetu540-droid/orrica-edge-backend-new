@@ -4,6 +4,15 @@ import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreUserById,
+  findFirestoreRecruiterPermission,
+  updateFirestoreUser,
+  deleteFirestoreUserRefreshTokens,
+} from '../repositories/firestoreAuthRepository';
+
+const useFirestoreUsers = () => shouldReadFromFirestore('users');
 
 const updateProfileSchema = z
   .object({
@@ -64,34 +73,68 @@ export const getMyProfile = async (
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        phone: true,
-        avatarUrl: true,
-        role: true,
-        recruiterId: true,
-        recruiterType: true,
-        mustSetPassword: true,
-        preferences: true,
-        isActive: true,
-        isEmailVerified: true,
-        lastLoginAt: true,
-        createdAt: true,
-        updatedAt: true,
-        recruiterPermissions: true,
-        teamLeader: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
+    let user: any;
+    if (useFirestoreUsers()) {
+      const rawUser = await findFirestoreUserById(userId);
+      if (rawUser) {
+        const [recruiterPermissions, tlRaw] = await Promise.all([
+          rawUser.role === 'RECRUITER' || rawUser.role === 'FREELANCE_RECRUITER'
+            ? findFirestoreRecruiterPermission(rawUser.id)
+            : Promise.resolve(null),
+          rawUser.teamLeaderId ? findFirestoreUserById(String(rawUser.teamLeaderId)) : Promise.resolve(null),
+        ]);
+        user = {
+          id: rawUser.id,
+          email: rawUser.email,
+          fullName: rawUser.fullName,
+          phone: rawUser.phone,
+          avatarUrl: rawUser.avatarUrl,
+          role: rawUser.role,
+          recruiterId: rawUser.recruiterId,
+          recruiterType: rawUser.recruiterType,
+          mustSetPassword: rawUser.mustSetPassword,
+          preferences: rawUser.preferences,
+          isActive: rawUser.isActive,
+          isEmailVerified: rawUser.isEmailVerified,
+          lastLoginAt: rawUser.lastLoginAt,
+          createdAt: rawUser.createdAt,
+          updatedAt: rawUser.updatedAt,
+          recruiterPermissions,
+          teamLeader: tlRaw
+            ? { id: tlRaw.id, fullName: tlRaw.fullName, email: tlRaw.email }
+            : null,
+        };
+      }
+    } else {
+      user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          phone: true,
+          avatarUrl: true,
+          role: true,
+          recruiterId: true,
+          recruiterType: true,
+          mustSetPassword: true,
+          preferences: true,
+          isActive: true,
+          isEmailVerified: true,
+          lastLoginAt: true,
+          createdAt: true,
+          updatedAt: true,
+          recruiterPermissions: true,
+          teamLeader: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
           },
         },
-      },
-    });
+      });
+    }
 
     if (!user || !user.isActive) {
       sendError(res, 'User profile not found or account is deactivated', 404);
@@ -134,17 +177,19 @@ export const updateMyProfile = async (
 
     const data = updateProfileSchema.parse(req.body);
 
-    const existingUser = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        fullName: true,
-        phone: true,
-        avatarUrl: true,
-        preferences: true,
-        isActive: true,
-      },
-    });
+    const existingUser = useFirestoreUsers()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            id: true,
+            fullName: true,
+            phone: true,
+            avatarUrl: true,
+            preferences: true,
+            isActive: true,
+          },
+        });
 
     if (!existingUser || !existingUser.isActive) {
       sendError(res, 'User account not found or is deactivated', 404);
@@ -171,28 +216,35 @@ export const updateMyProfile = async (
       };
     }
 
-    const updatedUser = await prisma.user.update({
-      where: { id: userId },
-      data: {
-        fullName: nextFullName,
-        phone: nextPhone,
-        avatarUrl: nextAvatarUrl,
-        preferences: mergedPreferences ?? undefined,
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        phone: true,
-        avatarUrl: true,
-        role: true,
-        recruiterId: true,
-        recruiterType: true,
-        preferences: true,
-        isActive: true,
-        updatedAt: true,
-      },
-    });
+    const updatedUser = useFirestoreUsers()
+      ? await updateFirestoreUser(userId, {
+          fullName: nextFullName,
+          phone: nextPhone,
+          avatarUrl: nextAvatarUrl,
+          preferences: mergedPreferences ?? existingUser.preferences ?? null,
+        })
+      : await prisma.user.update({
+          where: { id: userId },
+          data: {
+            fullName: nextFullName,
+            phone: nextPhone,
+            avatarUrl: nextAvatarUrl,
+            preferences: mergedPreferences ?? undefined,
+          },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            phone: true,
+            avatarUrl: true,
+            role: true,
+            recruiterId: true,
+            recruiterType: true,
+            preferences: true,
+            isActive: true,
+            updatedAt: true,
+          },
+        });
 
     await logAudit({
       req,
@@ -252,16 +304,18 @@ export const changePassword = async (
 
     const data = changePasswordSchema.parse(req.body);
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        passwordHash: true,
-        isActive: true,
-        mustSetPassword: true,
-      },
-    });
+    const user = useFirestoreUsers()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            id: true,
+            email: true,
+            passwordHash: true,
+            isActive: true,
+            mustSetPassword: true,
+          },
+        });
 
     if (!user || !user.isActive) {
       sendError(res, 'Account not found or inactive', 401);
@@ -298,24 +352,36 @@ export const changePassword = async (
     const newHash = await bcrypt.hash(data.newPassword, 12);
 
     // 4. Update in database and revoke existing refresh tokens atomically
-    await prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: user.id },
-        data: {
-          passwordHash: newHash,
-          mustSetPassword: false,
-          resetPasswordToken: null,
-          resetPasswordExpires: null,
-          failedLoginAttempts: 0,
-          lockUntil: null,
-        },
+    if (useFirestoreUsers()) {
+      await deleteFirestoreUserRefreshTokens(user.id).catch(() => {});
+      await updateFirestoreUser(user.id, {
+        passwordHash: newHash,
+        mustSetPassword: false,
+        resetPasswordToken: null,
+        resetPasswordExpires: null,
+        failedLoginAttempts: 0,
+        lockUntil: null,
       });
+    } else {
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: user.id },
+          data: {
+            passwordHash: newHash,
+            mustSetPassword: false,
+            resetPasswordToken: null,
+            resetPasswordExpires: null,
+            failedLoginAttempts: 0,
+            lockUntil: null,
+          },
+        });
 
-      // Revoke any existing refresh tokens to force re-authentication across active sessions
-      await tx.refreshToken.deleteMany({
-        where: { userId: user.id },
+        // Revoke any existing refresh tokens to force re-authentication across active sessions
+        await tx.refreshToken.deleteMany({
+          where: { userId: user.id },
+        });
       });
-    });
+    }
 
     await logAudit({
       req,
@@ -352,14 +418,16 @@ export const getMySettings = async (
       return;
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        preferences: true,
-        mfaEnabled: true,
-      },
-    });
+    const user = useFirestoreUsers()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            id: true,
+            preferences: true,
+            mfaEnabled: true,
+          },
+        });
 
     if (!user) {
       sendError(res, 'User not found', 404);
@@ -393,10 +461,12 @@ export const updateMySettings = async (
 
     const data = updateSettingsSchema.parse(req.body);
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { preferences: true },
-    });
+    const user = useFirestoreUsers()
+      ? await findFirestoreUserById(userId)
+      : await prisma.user.findUnique({
+          where: { id: userId },
+          select: { preferences: true },
+        });
 
     if (!user) {
       sendError(res, 'User not found', 404);
@@ -426,15 +496,17 @@ export const updateMySettings = async (
         : {}),
     };
 
-    const updatedUser = await prisma.user.update({
-      where: { id: userId },
-      data: { preferences: nextPreferences },
-      select: {
-        id: true,
-        preferences: true,
-        mfaEnabled: true,
-      },
-    });
+    const updatedUser = useFirestoreUsers()
+      ? await updateFirestoreUser(userId, { preferences: nextPreferences })
+      : await prisma.user.update({
+          where: { id: userId },
+          data: { preferences: nextPreferences },
+          select: {
+            id: true,
+            preferences: true,
+            mfaEnabled: true,
+          },
+        });
 
     sendSuccess(
       res,
@@ -463,9 +535,13 @@ export const logout = async (
   try {
     const userId = req.user?.userId;
     if (userId) {
-      await prisma.refreshToken.deleteMany({
-        where: { userId },
-      });
+      if (useFirestoreUsers()) {
+        await deleteFirestoreUserRefreshTokens(userId).catch(() => {});
+      } else {
+        await prisma.refreshToken.deleteMany({
+          where: { userId },
+        });
+      }
       await logAudit({
         req,
         action: 'LOGOUT',

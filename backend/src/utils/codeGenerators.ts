@@ -1,5 +1,9 @@
 import { PrismaClient, Prisma } from '@prisma/client';
 import { prisma as defaultPrisma } from '../prisma/client';
+import { requireFirestoreDb } from '../config/firebase';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { allocateFirestoreSequenceBatch } from '../repositories/firestoreCoreRepository';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 
 type DbClient = PrismaClient | Prisma.TransactionClient;
 
@@ -16,6 +20,26 @@ export const formatCandidateCode = (seqNum: number): string => {
  * Uses atomic PostgreSQL sequence when available, with resilient fallback for unit tests and unmigrated environments.
  */
 export const generateCandidateCode = async (client?: DbClient): Promise<string> => {
+  if (!client && shouldReadFromFirestore('candidates')) {
+    const [seq] = await allocateFirestoreSequenceBatch(
+      'candidate_code',
+      1,
+      'OE-CAND-',
+      async (db) => {
+        const snap = await db.collection(FIRESTORE_COLLECTIONS.candidates).select('candidateCode').get();
+        let maxSeq = 0;
+        for (const doc of snap.docs) {
+          const code = String(doc.data()?.candidateCode || '');
+          const m = code.match(/^OE-CAND-(\d+)$/i) || code.match(/^CND-(\d+)$/i);
+          if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
+        }
+        return maxSeq;
+      },
+      requireFirestoreDb()
+    );
+    return formatCandidateCode(seq);
+  }
+
   const db: any = client || defaultPrisma;
 
   // 1. Attempt atomic allocation via PostgreSQL sequence using root Prisma client.
@@ -108,6 +132,26 @@ export const generateCandidateCodesBatch = async (
   client?: DbClient
 ): Promise<string[]> => {
   if (count <= 0) return [];
+  if (!client && shouldReadFromFirestore('candidates')) {
+    const seqs = await allocateFirestoreSequenceBatch(
+      'candidate_code',
+      count,
+      'OE-CAND-',
+      async (db) => {
+        const snap = await db.collection(FIRESTORE_COLLECTIONS.candidates).select('candidateCode').get();
+        let maxSeq = 0;
+        for (const doc of snap.docs) {
+          const code = String(doc.data()?.candidateCode || '');
+          const m = code.match(/^OE-CAND-(\d+)$/i) || code.match(/^CND-(\d+)$/i);
+          if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
+        }
+        return maxSeq;
+      },
+      requireFirestoreDb()
+    );
+    return seqs.map((s) => formatCandidateCode(s));
+  }
+
   const db: any = client || defaultPrisma;
 
   let generatedCodes: string[] = [];
@@ -210,6 +254,25 @@ export const generateCandidateCodesBatch = async (
  * Generates an auto-incrementing Application Code in the format: APP-XXXXXX (e.g. APP-000938)
  */
 export const generateApplicationCode = async (client?: DbClient): Promise<string> => {
+  if (!client && shouldReadFromFirestore('applications')) {
+    const [seq] = await allocateFirestoreSequenceBatch(
+      'application_code',
+      1,
+      'APP-',
+      async (db) => {
+        const snap = await db.collection(FIRESTORE_COLLECTIONS.applications).select('applicationCode').get();
+        let maxSeq = 0;
+        for (const doc of snap.docs) {
+          const m = String(doc.data()?.applicationCode || '').match(/^APP-(\d+)$/i);
+          if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
+        }
+        return maxSeq;
+      },
+      requireFirestoreDb()
+    );
+    return `APP-${String(seq).padStart(6, '0')}`;
+  }
+
   const db: any = client || defaultPrisma;
 
   try {
@@ -250,9 +313,32 @@ export const generateApplicationCode = async (client?: DbClient): Promise<string
  * Generates an auto-incrementing Job Code in the format: OE-YYYY-XXXXX (e.g. OE-2026-00124)
  */
 export const generateJobCode = async (client?: DbClient): Promise<string> => {
-  const db: any = client || defaultPrisma;
   const currentYear = new Date().getFullYear();
   const prefix = `OE-${currentYear}-`;
+
+  if (!client && shouldReadFromFirestore('jobs')) {
+    const [seq] = await allocateFirestoreSequenceBatch(
+      `job_code_${currentYear}`,
+      1,
+      prefix,
+      async (db) => {
+        const snap = await db.collection(FIRESTORE_COLLECTIONS.jobs).select('jobCode').get();
+        let maxSeq = 0;
+        for (const doc of snap.docs) {
+          const jc = String(doc.data()?.jobCode || '');
+          if (jc.startsWith(prefix)) {
+            const num = parseInt(jc.slice(prefix.length), 10);
+            if (!isNaN(num)) maxSeq = Math.max(maxSeq, num);
+          }
+        }
+        return maxSeq;
+      },
+      requireFirestoreDb()
+    );
+    return `${prefix}${String(seq).padStart(5, '0')}`;
+  }
+
+  const db: any = client || defaultPrisma;
 
   try {
     const jobModel = db?.job || defaultPrisma?.job;

@@ -9,14 +9,48 @@ import { logAudit } from '../services/audit.service';
 import { dispatchEmail, sendDynamicEmail } from '../services/email.service';
 import { generateSecureTemporaryPassword } from '../utils/password';
 import { ALLOWED_SUB_ADMIN_SECTIONS, ADMIN_ONLY_SECTIONS } from '../middlewares/auth.middleware';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreUserByEmail,
+  findFirestoreUserById,
+} from '../repositories/firestoreAuthRepository';
+import {
+  createFirestoreEmployeeUserAtomic,
+  deleteFirestoreEmployeeUserCascade,
+  getFirestoreAdminPortalData,
+  listFirestoreAuditLogs,
+  listFirestoreEmployeeUsers,
+  resetFirestoreEmployeeCredentialsAtomic,
+  updateFirestoreEmployeeUserAtomic,
+} from '../repositories/firestoreDashboardAdminRepository';
 
 export const getAdminPortalData = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+    const fsData = useFirestore ? await getFirestoreAdminPortalData(userId) : null;
     const [
       clients, candidates, jobs, recruiters, interviews, assessments, attempts, payouts, replacements, invoices,
       blogPosts, inquiries, notifications, emailTemplates, auditLogs
-    ] = await Promise.all([
+    ] = fsData
+      ? [
+          fsData.clients,
+          fsData.candidates,
+          fsData.jobs,
+          fsData.recruiters,
+          fsData.interviews,
+          fsData.assessments,
+          fsData.attempts,
+          fsData.payouts,
+          fsData.replacements,
+          fsData.invoices,
+          fsData.blogPosts,
+          fsData.inquiries,
+          fsData.notifications,
+          fsData.emailTemplates,
+          fsData.auditLogs,
+        ]
+      : await Promise.all([
       prisma.client.findMany({ orderBy: { createdAt: 'desc' } }),
       prisma.candidate.findMany({
         where: { isArchived: false },
@@ -175,165 +209,191 @@ export const getAuditLogs = async (req: Request, res: Response, next: NextFuncti
     const venueParam = typeof req.query.venue === 'string' ? req.query.venue.trim() : '';
     const statusParam = typeof req.query.status === 'string' ? req.query.status.trim() : '';
 
-    const where: any = {};
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+    let total = 0;
+    let rawLogs: any[] = [];
+    let resolvedCandidates: any[] = [];
+    let resolvedUsers: any[] = [];
+    let allRecruiters: any[] = [];
+    let allUsers: any[] = [];
 
-    // 1. Date Range
-    if (startDate || endDate) {
-      where.createdAt = {};
-      if (startDate) {
-        const start = new Date(startDate.includes('T') ? startDate : `${startDate}T00:00:00.000Z`);
-        if (!isNaN(start.getTime())) where.createdAt.gte = start;
-      }
-      if (endDate) {
-        const end = new Date(endDate.includes('T') ? endDate : `${endDate}T23:59:59.999Z`);
-        if (!isNaN(end.getTime())) where.createdAt.lte = end;
-      }
-    }
-
-
-    if (moduleParam && moduleParam !== 'ALL') {
-      where.module = moduleParam;
-    }
-    // 2. Action Filter
-    if (action && action !== 'ALL') {
-      const actionGroups: Record<string, string[]> = {
-        CANDIDATE_ASSIGNED: ['ASSIGN_CANDIDATE_RECRUITER', 'OWNER_ASSIGNED'],
-        CANDIDATE_REASSIGNED: ['REASSIGN_CANDIDATE_RECRUITER', 'TRANSFER_CANDIDATE_RECRUITER'],
-        CANDIDATE_TRANSFERRED: ['TRANSFER_CANDIDATE_RECRUITER'],
-        CANDIDATE_CREATED: ['CREATE_CANDIDATE', 'PUBLIC_FORM_SUBMITTED', 'Candidate Created'],
-        CANDIDATE_UPDATED: ['UPDATE_CANDIDATE', 'UPDATE_APPLICATION_STAGE', 'Status Changed'],
-        BULK_CANDIDATE_IMPORT: ['BULK_CANDIDATE_IMPORT'],
-      };
-      const matched = actionGroups[action] || [action];
-      where.action = { in: matched };
-    }
-
-    // 3. Performed By Filter
-    if (performedBy && performedBy !== 'ALL') {
-      where.userId = performedBy;
-    }
-
-    // 4. Candidate Search Filter
-    if (search) {
-      const matchedCandidates = await prisma.candidate.findMany({
-        where: {
-          OR: [
-            { fullName: { contains: search, mode: 'insensitive' } },
-            { name: { contains: search, mode: 'insensitive' } },
-            { candidateCode: { contains: search, mode: 'insensitive' } },
-            { id: { contains: search, mode: 'insensitive' } },
-          ],
-        },
-        select: { id: true },
-        take: 300,
+    if (useFirestore) {
+      const resFs = await listFirestoreAuditLogs({
+        page,
+        limit,
+        search,
+        action,
+        performedBy,
+        assignedTo,
+        startDate,
+        endDate,
+        sortBy,
+        moduleParam,
       });
-      const candIds = matchedCandidates.map((c) => c.id);
+      total = resFs.total;
+      rawLogs = resFs.rawLogs;
+      resolvedCandidates = resFs.resolvedCandidates;
+      resolvedUsers = resFs.resolvedUsers;
+      allRecruiters = resFs.allRecruiters;
+      allUsers = resFs.allUsers;
+    } else {
+      const where: any = {};
 
-      where.OR = [
-        { entityId: { in: candIds.length > 0 ? candIds : ['__NO_MATCH__'] } },
-        { entity: { contains: search, mode: 'insensitive' } },
-        { action: { contains: search, mode: 'insensitive' } },
-      ];
-    }
+      // 1. Date Range
+      if (startDate || endDate) {
+        where.createdAt = {};
+        if (startDate) {
+          const start = new Date(startDate.includes('T') ? startDate : `${startDate}T00:00:00.000Z`);
+          if (!isNaN(start.getTime())) where.createdAt.gte = start;
+        }
+        if (endDate) {
+          const end = new Date(endDate.includes('T') ? endDate : `${endDate}T23:59:59.999Z`);
+          if (!isNaN(end.getTime())) where.createdAt.lte = end;
+        }
+      }
 
-    // 5. Assigned To Filter
-    if (assignedTo && assignedTo !== 'ALL') {
-      // Find candidate IDs currently or previously associated with this recruiter
-      const candidateMatches = await prisma.candidate.findMany({
-        where: {
-          OR: [
-            { ownerRecruiterId: assignedTo },
-            { sourcingRecruiterId: assignedTo },
-          ],
-        },
-        select: { id: true },
-        take: 300,
-      });
-      const candIds = candidateMatches.map((c) => c.id);
+      if (moduleParam && moduleParam !== 'ALL') {
+        where.module = moduleParam;
+      }
+      // 2. Action Filter
+      if (action && action !== 'ALL') {
+        const actionGroups: Record<string, string[]> = {
+          CANDIDATE_ASSIGNED: ['ASSIGN_CANDIDATE_RECRUITER', 'OWNER_ASSIGNED'],
+          CANDIDATE_REASSIGNED: ['REASSIGN_CANDIDATE_RECRUITER', 'TRANSFER_CANDIDATE_RECRUITER'],
+          CANDIDATE_TRANSFERRED: ['TRANSFER_CANDIDATE_RECRUITER'],
+          CANDIDATE_CREATED: ['CREATE_CANDIDATE', 'PUBLIC_FORM_SUBMITTED', 'Candidate Created'],
+          CANDIDATE_UPDATED: ['UPDATE_CANDIDATE', 'UPDATE_APPLICATION_STAGE', 'Status Changed'],
+          BULK_CANDIDATE_IMPORT: ['BULK_CANDIDATE_IMPORT'],
+        };
+        const matched = actionGroups[action] || [action];
+        where.action = { in: matched };
+      }
 
-      where.AND = [
-        ...(where.AND || []),
-        {
-          OR: [
-            { entityId: { in: candIds } },
-            { newValue: { path: ['ownerRecruiterId'], equals: assignedTo } },
-            { oldValue: { path: ['ownerRecruiterId'], equals: assignedTo } },
-          ],
-        },
-      ];
-    }
+      // 3. Performed By Filter
+      if (performedBy && performedBy !== 'ALL') {
+        where.userId = performedBy;
+      }
 
-    // 6. Chronological Sorting by event timestamp (with stable id tie-breaker)
-    const orderBy: any = sortBy === 'oldest'
-      ? [{ createdAt: 'asc' }, { id: 'asc' }]
-      : [{ createdAt: 'desc' }, { id: 'desc' }];
+      // 4. Candidate Search Filter
+      if (search) {
+        const matchedCandidates = await prisma.candidate.findMany({
+          where: {
+            OR: [
+              { fullName: { contains: search, mode: 'insensitive' } },
+              { name: { contains: search, mode: 'insensitive' } },
+              { candidateCode: { contains: search, mode: 'insensitive' } },
+              { id: { contains: search, mode: 'insensitive' } },
+            ],
+          },
+          select: { id: true },
+          take: 300,
+        });
+        const candIds = matchedCandidates.map((c) => c.id);
 
-    const total = await prisma.auditLog.count({ where });
-    const skip = (page - 1) * limit;
+        where.OR = [
+          { entityId: { in: candIds.length > 0 ? candIds : ['__NO_MATCH__'] } },
+          { entity: { contains: search, mode: 'insensitive' } },
+          { action: { contains: search, mode: 'insensitive' } },
+        ];
+      }
 
-    const rawLogs = await prisma.auditLog.findMany({
-      where,
-      orderBy,
-      skip,
-      take: limit,
-      include: {
-        user: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-            role: true,
+      // 5. Assigned To Filter
+      if (assignedTo && assignedTo !== 'ALL') {
+        const candidateMatches = await prisma.candidate.findMany({
+          where: {
+            OR: [
+              { ownerRecruiterId: assignedTo },
+              { sourcingRecruiterId: assignedTo },
+            ],
+          },
+          select: { id: true },
+          take: 300,
+        });
+        const candIds = candidateMatches.map((c) => c.id);
+
+        where.AND = [
+          ...(where.AND || []),
+          {
+            OR: [
+              { entityId: { in: candIds } },
+              { newValue: { path: ['ownerRecruiterId'], equals: assignedTo } },
+              { oldValue: { path: ['ownerRecruiterId'], equals: assignedTo } },
+            ],
+          },
+        ];
+      }
+
+      // 6. Chronological Sorting by event timestamp (with stable id tie-breaker)
+      const orderBy: any = sortBy === 'oldest'
+        ? [{ createdAt: 'asc' }, { id: 'asc' }]
+        : [{ createdAt: 'desc' }, { id: 'desc' }];
+
+      total = await prisma.auditLog.count({ where });
+      const skip = (page - 1) * limit;
+
+      rawLogs = await prisma.auditLog.findMany({
+        where,
+        orderBy,
+        skip,
+        take: limit,
+        include: {
+          user: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              role: true,
+            },
           },
         },
-      },
-    });
+      });
 
-    // 7. Batch resolve candidate & recruiter details
-    const candidateIdSet = new Set<string>();
-    const userIdSet = new Set<string>();
+      const candidateIdSet = new Set<string>();
+      const userIdSet = new Set<string>();
 
-    rawLogs.forEach((log: any) => {
-      const isCandidateModule = log.module === 'CANDIDATES' || (log.entity && String(log.entity).toLowerCase().includes('candidate'));
-      if (isCandidateModule && log.entityId && log.entityId.length > 5 && !log.entityId.startsWith('batch-')) {
-        candidateIdSet.add(log.entityId);
-      }
-      const nv = log.newValue as any;
-      const ov = log.oldValue as any;
-      if (nv?.candidateId) candidateIdSet.add(nv.candidateId);
-      if (ov?.candidateId) candidateIdSet.add(ov.candidateId);
+      rawLogs.forEach((log: any) => {
+        const isCandidateModule = log.module === 'CANDIDATES' || (log.entity && String(log.entity).toLowerCase().includes('candidate'));
+        if (isCandidateModule && log.entityId && log.entityId.length > 5 && !log.entityId.startsWith('batch-')) {
+          candidateIdSet.add(log.entityId);
+        }
+        const nv = log.newValue as any;
+        const ov = log.oldValue as any;
+        if (nv?.candidateId) candidateIdSet.add(nv.candidateId);
+        if (ov?.candidateId) candidateIdSet.add(ov.candidateId);
 
-      if (nv?.ownerRecruiterId) userIdSet.add(nv.ownerRecruiterId);
-      if (ov?.ownerRecruiterId) userIdSet.add(ov.ownerRecruiterId);
-      if (nv?.assignedRecruiterId) userIdSet.add(nv.assignedRecruiterId);
-      if (ov?.assignedRecruiterId) userIdSet.add(ov.assignedRecruiterId);
-      if (nv?.recruiterId) userIdSet.add(nv.recruiterId);
-      if (ov?.recruiterId) userIdSet.add(ov.recruiterId);
-    });
+        if (nv?.ownerRecruiterId) userIdSet.add(nv.ownerRecruiterId);
+        if (ov?.ownerRecruiterId) userIdSet.add(ov.ownerRecruiterId);
+        if (nv?.assignedRecruiterId) userIdSet.add(nv.assignedRecruiterId);
+        if (ov?.assignedRecruiterId) userIdSet.add(ov.assignedRecruiterId);
+        if (nv?.recruiterId) userIdSet.add(nv.recruiterId);
+        if (ov?.recruiterId) userIdSet.add(ov.recruiterId);
+      });
 
-    const [resolvedCandidates, resolvedUsers, allRecruiters, allUsers] = await Promise.all([
-      candidateIdSet.size > 0
-        ? prisma.candidate.findMany({
-            where: { id: { in: Array.from(candidateIdSet) } },
-            select: { id: true, candidateCode: true, fullName: true, name: true, ownerRecruiterId: true },
-          })
-        : Promise.resolve([]),
-      userIdSet.size > 0
-        ? prisma.user.findMany({
-            where: { id: { in: Array.from(userIdSet) } },
-            select: { id: true, fullName: true, email: true, role: true },
-          })
-        : Promise.resolve([]),
-      prisma.user.findMany({
-        where: { role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] }, isActive: true },
-        select: { id: true, fullName: true, email: true },
-        orderBy: { fullName: 'asc' },
-      }),
-      prisma.user.findMany({
-        where: { isActive: true },
-        select: { id: true, fullName: true, email: true, role: true },
-        orderBy: { fullName: 'asc' },
-      }),
-    ]);
+      [resolvedCandidates, resolvedUsers, allRecruiters, allUsers] = await Promise.all([
+        candidateIdSet.size > 0
+          ? prisma.candidate.findMany({
+              where: { id: { in: Array.from(candidateIdSet) } },
+              select: { id: true, candidateCode: true, fullName: true, name: true, ownerRecruiterId: true },
+            })
+          : Promise.resolve([]),
+        userIdSet.size > 0
+          ? prisma.user.findMany({
+              where: { id: { in: Array.from(userIdSet) } },
+              select: { id: true, fullName: true, email: true, role: true },
+            })
+          : Promise.resolve([]),
+        prisma.user.findMany({
+          where: { role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] }, isActive: true },
+          select: { id: true, fullName: true, email: true },
+          orderBy: { fullName: 'asc' },
+        }),
+        prisma.user.findMany({
+          where: { isActive: true },
+          select: { id: true, fullName: true, email: true, role: true },
+          orderBy: { fullName: 'asc' },
+        }),
+      ]);
+    }
 
     const candidateMap = new Map<string, any>(resolvedCandidates.map((c: any) => [c.id, c]));
     const userMap = new Map<string, any>(resolvedUsers.map((u: any) => [u.id, u]));
@@ -510,10 +570,14 @@ export const createEmployeeUser = async (req: Request, res: Response, next: Next
       }
     }
 
-    const existing = await prisma.user.findUnique({
-      where: { email: data.email },
-      select: { id: true },
-    });
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+
+    const existing = useFirestore
+      ? await findFirestoreUserByEmail(data.email)
+      : await prisma.user.findUnique({
+          where: { email: data.email },
+          select: { id: true },
+        });
     if (existing) {
       sendError(res, 'A user with this email address already exists.', 409);
       return;
@@ -522,70 +586,105 @@ export const createEmployeeUser = async (req: Request, res: Response, next: Next
     const temporaryPassword = generateSecureTemporaryPassword();
     const passwordHash = await bcrypt.hash(temporaryPassword, 12);
 
-    let recruiterId: string | null = null;
-    let recruiterType: 'INTERNAL' | 'FREELANCER' | null = null;
     let rawSetupToken: string | null = null;
     let tokenHash: string | null = null;
     let tokenExpiry: Date | null = null;
 
     if (data.role === 'RECRUITER' || data.role === 'FREELANCE_RECRUITER') {
-      const recruiters = await prisma.user.findMany({
-        where: { role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] }, recruiterId: { not: null } },
-        select: { recruiterId: true },
-      });
-      let highest = 0;
-      for (const rec of recruiters) {
-        const match = rec.recruiterId?.match(/^REC-(\d+)$/);
-        if (!match) continue;
-        const number = Number(match[1]);
-        if (Number.isFinite(number) && number > highest) highest = number;
-      }
-      recruiterId = `REC-${String(highest + 1).padStart(4, '0')}`;
-      recruiterType = data.role === 'FREELANCE_RECRUITER' ? 'FREELANCER' : 'INTERNAL';
-
       rawSetupToken = crypto.randomBytes(32).toString('hex');
       tokenHash = crypto.createHash('sha256').update(rawSetupToken).digest('hex');
       const expiryHours = config.recruiter.passwordSetupExpiryHours || 24;
       tokenExpiry = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
     }
 
-    const user = await prisma.user.create({
-      data: {
+    let user: any;
+    if (useFirestore) {
+      user = await createFirestoreEmployeeUserAtomic({
         email: data.email,
         passwordHash,
         fullName: data.fullName,
-        role: data.role as any,
-        phone: data.phone || undefined,
-        recruiterId,
-        recruiterType: recruiterType || undefined,
+        role: data.role,
+        phone: data.phone,
         teamLeaderId: data.teamLeaderId || null,
         permissions: data.permissions || [],
-        mustSetPassword: true,
-        resetPasswordToken: tokenHash,
-        resetPasswordExpires: tokenExpiry,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        recruiterId: true,
-        recruiterType: true,
-        teamLeaderId: true,
-        permissions: true,
-        subAdminId: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
-
-    if (data.role === 'SUB_ADMIN' && Array.isArray(data.assignedRecruiterIds) && data.assignedRecruiterIds.length > 0) {
-      await prisma.user.updateMany({
-        where: { id: { in: data.assignedRecruiterIds } },
-        data: { subAdminId: user.id },
+        rawSetupToken,
+        tokenHash,
+        tokenExpiry,
+        assignedRecruiterIds: data.assignedRecruiterIds,
       });
+    } else {
+      let recruiterId: string | null = null;
+      let recruiterType: 'INTERNAL' | 'FREELANCER' | null = null;
+      if (data.role === 'RECRUITER' || data.role === 'FREELANCE_RECRUITER') {
+        const recruiters = await prisma.user.findMany({
+          where: { role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] }, recruiterId: { not: null } },
+          select: { recruiterId: true },
+        });
+        let highest = 0;
+        for (const rec of recruiters) {
+          const match = rec.recruiterId?.match(/^REC-(\d+)$/);
+          if (!match) continue;
+          const number = Number(match[1]);
+          if (Number.isFinite(number) && number > highest) highest = number;
+        }
+        recruiterId = `REC-${String(highest + 1).padStart(4, '0')}`;
+        recruiterType = data.role === 'FREELANCE_RECRUITER' ? 'FREELANCER' : 'INTERNAL';
+      }
+
+      user = await prisma.user.create({
+        data: {
+          email: data.email,
+          passwordHash,
+          fullName: data.fullName,
+          role: data.role as any,
+          phone: data.phone || undefined,
+          recruiterId,
+          recruiterType: recruiterType || undefined,
+          teamLeaderId: data.teamLeaderId || null,
+          permissions: data.permissions || [],
+          mustSetPassword: true,
+          resetPasswordToken: tokenHash,
+          resetPasswordExpires: tokenExpiry,
+          isActive: true,
+        },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          phone: true,
+          recruiterId: true,
+          recruiterType: true,
+          teamLeaderId: true,
+          permissions: true,
+          subAdminId: true,
+          isActive: true,
+          createdAt: true,
+        },
+      });
+
+      if (data.role === 'SUB_ADMIN' && Array.isArray(data.assignedRecruiterIds) && data.assignedRecruiterIds.length > 0) {
+        await prisma.user.updateMany({
+          where: { id: { in: data.assignedRecruiterIds } },
+          data: { subAdminId: user.id },
+        });
+      }
+
+      if (data.role === 'RECRUITER' || data.role === 'FREELANCE_RECRUITER') {
+        await prisma.recruiterPermission.create({
+          data: {
+            recruiterId: user.id,
+            dashboard: true,
+            candidates: true,
+            jobs: true,
+            applications: true,
+            interviews: true,
+            payouts: data.role === 'FREELANCE_RECRUITER',
+            reports: false,
+            settings: false,
+          },
+        });
+      }
     }
 
     const frontendBaseUrl = (process.env.FRONTEND_URL || 'https://orricaedge.com').replace(/\/+$/, '');
@@ -594,20 +693,6 @@ export const createEmployeeUser = async (req: Request, res: Response, next: Next
     let emailErrorReason: string | undefined;
 
     if (data.role === 'RECRUITER' || data.role === 'FREELANCE_RECRUITER') {
-      await prisma.recruiterPermission.create({
-        data: {
-          recruiterId: user.id,
-          dashboard: true,
-          candidates: true,
-          jobs: true,
-          applications: true,
-          interviews: true,
-          payouts: data.role === 'FREELANCE_RECRUITER',
-          reports: false,
-          settings: false,
-        },
-      });
-
       const setupUrl = `${config.recruiter.passwordSetupUrl}?token=${rawSetupToken}&email=${encodeURIComponent(user.email)}`;
       try {
         await sendDynamicEmail({
@@ -681,6 +766,12 @@ export const createEmployeeUser = async (req: Request, res: Response, next: Next
 
 export const getEmployeeUsers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (shouldReadFromFirestore('adminPortal')) {
+      const employees = await listFirestoreEmployeeUsers();
+      sendSuccess(res, { employees });
+      return;
+    }
+
     const select = {
       id: true,
       email: true,
@@ -749,10 +840,13 @@ export const updateEmployeeUser = async (req: Request, res: Response, next: Next
       return;
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id },
-      select: { id: true, role: true, email: true, fullName: true },
-    });
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+    const targetUser: any = useFirestore
+      ? await findFirestoreUserById(id)
+      : await prisma.user.findUnique({
+          where: { id },
+          select: { id: true, role: true, email: true, fullName: true },
+        });
 
     if (!targetUser) {
       sendError(res, 'Employee not found', 404);
@@ -800,50 +894,55 @@ export const updateEmployeeUser = async (req: Request, res: Response, next: Next
       }
     }
 
-    if (parsed.assignedRecruiterIds !== undefined) {
-      await prisma.user.updateMany({
-        where: { subAdminId: id },
-        data: { subAdminId: null },
-      });
-
-      if (parsed.assignedRecruiterIds.length > 0) {
+    let updated: any;
+    if (useFirestore) {
+      updated = await updateFirestoreEmployeeUserAtomic(id, parsed, targetUser);
+    } else {
+      if (parsed.assignedRecruiterIds !== undefined) {
         await prisma.user.updateMany({
-          where: { id: { in: parsed.assignedRecruiterIds } },
-          data: { subAdminId: id },
+          where: { subAdminId: id },
+          data: { subAdminId: null },
         });
-      }
-    }
 
-    const updated = await prisma.user.update({
-      where: { id },
-      data: {
-        ...(parsed.fullName ? { fullName: parsed.fullName } : {}),
-        ...(parsed.email ? { email: parsed.email } : {}),
-        ...(parsed.phone !== undefined ? { phone: parsed.phone } : {}),
-        ...(parsed.role ? { role: parsed.role as any } : {}),
-        ...(parsed.isActive !== undefined ? { isActive: parsed.isActive } : {}),
-        ...(parsed.permissions !== undefined ? { permissions: parsed.permissions } : {}),
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        phone: true,
-        isActive: true,
-        permissions: true,
-        subAdminId: true,
-        assignedRecruiters: {
-          select: {
-            id: true,
-            fullName: true,
-            recruiterId: true,
-            email: true,
-            isActive: true,
+        if (parsed.assignedRecruiterIds.length > 0) {
+          await prisma.user.updateMany({
+            where: { id: { in: parsed.assignedRecruiterIds } },
+            data: { subAdminId: id },
+          });
+        }
+      }
+
+      updated = await prisma.user.update({
+        where: { id },
+        data: {
+          ...(parsed.fullName ? { fullName: parsed.fullName } : {}),
+          ...(parsed.email ? { email: parsed.email } : {}),
+          ...(parsed.phone !== undefined ? { phone: parsed.phone } : {}),
+          ...(parsed.role ? { role: parsed.role as any } : {}),
+          ...(parsed.isActive !== undefined ? { isActive: parsed.isActive } : {}),
+          ...(parsed.permissions !== undefined ? { permissions: parsed.permissions } : {}),
+        },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          phone: true,
+          isActive: true,
+          permissions: true,
+          subAdminId: true,
+          assignedRecruiters: {
+            select: {
+              id: true,
+              fullName: true,
+              recruiterId: true,
+              email: true,
+              isActive: true,
+            },
           },
         },
-      },
-    });
+      });
+    }
 
     await logAudit({
       req,
@@ -869,10 +968,13 @@ export const deleteEmployeeUser = async (req: Request, res: Response, next: Next
       return;
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id },
-      select: { id: true, role: true, email: true, fullName: true },
-    });
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+    const targetUser: any = useFirestore
+      ? await findFirestoreUserById(id)
+      : await prisma.user.findUnique({
+          where: { id },
+          select: { id: true, role: true, email: true, fullName: true },
+        });
 
     if (!targetUser) {
       sendError(res, 'Employee not found', 404);
@@ -884,21 +986,25 @@ export const deleteEmployeeUser = async (req: Request, res: Response, next: Next
       return;
     }
 
-    // Unassign candidates and delete user
-    await prisma.$transaction(async (tx) => {
-      await tx.candidate.updateMany({ where: { createdById: id }, data: { createdById: null } });
-      await tx.candidate.updateMany({ where: { ownerRecruiterId: id }, data: { ownerRecruiterId: null } });
-      await tx.candidate.updateMany({ where: { sourcingRecruiterId: id }, data: { sourcingRecruiterId: null } });
-      await tx.candidate.updateMany({ where: { archivedById: id }, data: { archivedById: null } });
-      await tx.candidate.updateMany({ where: { teamLeaderId: id }, data: { teamLeaderId: null } });
-      await tx.candidate.updateMany({ where: { userId: id }, data: { userId: null } });
-      await tx.candidateActivity.updateMany({ where: { userId: id }, data: { userId: null } });
-      await tx.candidateTimeline.updateMany({ where: { userId: id }, data: { userId: null } });
-      await tx.refreshToken.deleteMany({ where: { userId: id } });
-      await tx.notification.deleteMany({ where: { userId: id } });
-      await tx.recruiterPermission.deleteMany({ where: { recruiterId: id } });
-      await tx.user.delete({ where: { id } });
-    });
+    if (useFirestore) {
+      await deleteFirestoreEmployeeUserCascade(id);
+    } else {
+      // Unassign candidates and delete user
+      await prisma.$transaction(async (tx) => {
+        await tx.candidate.updateMany({ where: { createdById: id }, data: { createdById: null } });
+        await tx.candidate.updateMany({ where: { ownerRecruiterId: id }, data: { ownerRecruiterId: null } });
+        await tx.candidate.updateMany({ where: { sourcingRecruiterId: id }, data: { sourcingRecruiterId: null } });
+        await tx.candidate.updateMany({ where: { archivedById: id }, data: { archivedById: null } });
+        await tx.candidate.updateMany({ where: { teamLeaderId: id }, data: { teamLeaderId: null } });
+        await tx.candidate.updateMany({ where: { userId: id }, data: { userId: null } });
+        await tx.candidateActivity.updateMany({ where: { userId: id }, data: { userId: null } });
+        await tx.candidateTimeline.updateMany({ where: { userId: id }, data: { userId: null } });
+        await tx.refreshToken.deleteMany({ where: { userId: id } });
+        await tx.notification.deleteMany({ where: { userId: id } });
+        await tx.recruiterPermission.deleteMany({ where: { recruiterId: id } });
+        await tx.user.delete({ where: { id } });
+      });
+    }
 
     await logAudit({
       req,
@@ -920,17 +1026,20 @@ export const resetEmployeeCredentials = async (req: Request, res: Response, next
   try {
     const { id } = req.params;
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        recruiterId: true,
-        isActive: true,
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('adminPortal');
+    const targetUser: any = useFirestore
+      ? await findFirestoreUserById(id)
+      : await prisma.user.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            role: true,
+            recruiterId: true,
+            isActive: true,
+          },
+        });
 
     if (!targetUser) {
       sendError(res, 'Employee account not found.', 404);
@@ -959,29 +1068,38 @@ export const resetEmployeeCredentials = async (req: Request, res: Response, next
     const temporaryPassword = generateSecureTemporaryPassword();
     const passwordHash = await bcrypt.hash(temporaryPassword, 12);
 
-    // 2. Revoke all existing refresh tokens
-    await prisma.refreshToken.deleteMany({
-      where: { userId: targetUser.id },
-    });
-
     // 3. Generate cryptographic setup token for secure password setup
     const rawSetupToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = crypto.createHash('sha256').update(rawSetupToken).digest('hex');
     const expiryHours = config.recruiter.passwordSetupExpiryHours || 24;
     const tokenExpiry = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
 
-    // 4. Update user passwordHash, setup token, and mustSetPassword
-    await prisma.user.update({
-      where: { id: targetUser.id },
-      data: {
+    if (useFirestore) {
+      await resetFirestoreEmployeeCredentialsAtomic({
+        userId: targetUser.id,
         passwordHash,
-        mustSetPassword: true,
-        resetPasswordToken: tokenHash,
-        resetPasswordExpires: tokenExpiry,
-        failedLoginAttempts: 0,
-        lockUntil: null,
-      },
-    });
+        tokenHash,
+        tokenExpiry,
+      });
+    } else {
+      // 2. Revoke all existing refresh tokens
+      await prisma.refreshToken.deleteMany({
+        where: { userId: targetUser.id },
+      });
+
+      // 4. Update user passwordHash, setup token, and mustSetPassword
+      await prisma.user.update({
+        where: { id: targetUser.id },
+        data: {
+          passwordHash,
+          mustSetPassword: true,
+          resetPasswordToken: tokenHash,
+          resetPasswordExpires: tokenExpiry,
+          failedLoginAttempts: 0,
+          lockUntil: null,
+        },
+      });
+    }
 
     // 5. Send welcome email with secure expiring password setup link
     const frontendBaseUrl = (process.env.FRONTEND_URL || 'https://orricaedge.com').replace(/\/+$/, '');

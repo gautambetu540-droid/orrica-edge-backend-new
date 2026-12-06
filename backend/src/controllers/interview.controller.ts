@@ -4,6 +4,14 @@ import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { sendInterviewScheduledEmailAsync } from '../services/email.service';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreInterviewWithApplication,
+  getFirestoreApplicationForInterview,
+  isFirestoreRecruiterInTLPod,
+  scheduleFirestoreInterviewAtomic,
+  updateFirestoreInterviewRecord,
+} from '../repositories/firestoreRecruitmentRepository';
 
 const scheduleInterviewSchema = z.object({
   applicationId: z.string().uuid(),
@@ -45,11 +53,15 @@ const canAccessApplicationForInterview = async (
       return true;
     }
     if (application.recruiterId) {
-      const rec = await prisma.user.findFirst({
-        where: { id: application.recruiterId, teamLeaderId: user.userId },
-        select: { id: true },
-      });
-      if (rec) return true;
+      if (shouldReadFromFirestore('interviews')) {
+        if (await isFirestoreRecruiterInTLPod(application.recruiterId, user.userId)) return true;
+      } else {
+        const rec = await prisma.user.findFirst({
+          where: { id: application.recruiterId, teamLeaderId: user.userId },
+          select: { id: true },
+        });
+        if (rec) return true;
+      }
     }
     return false;
   }
@@ -69,22 +81,25 @@ export const scheduleInterview = async (req: Request, res: Response, next: NextF
   try {
     const data = scheduleInterviewSchema.parse(req.body);
 
-    const application = await prisma.application.findUnique({
-      where: { id: data.applicationId },
-      include: {
-        job: { select: { id: true, title: true, client: { select: { companyName: true } } } },
-        candidate: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-            ownerRecruiterId: true,
-            sourcingRecruiterId: true,
-            teamLeaderId: true,
+    const useFirestore = shouldReadFromFirestore('interviews');
+    const application: any = useFirestore
+      ? await getFirestoreApplicationForInterview(data.applicationId)
+      : await prisma.application.findUnique({
+          where: { id: data.applicationId },
+          include: {
+            job: { select: { id: true, title: true, client: { select: { companyName: true } } } },
+            candidate: {
+              select: {
+                id: true,
+                fullName: true,
+                email: true,
+                ownerRecruiterId: true,
+                sourcingRecruiterId: true,
+                teamLeaderId: true,
+              },
+            },
           },
-        },
-      },
-    });
+        });
 
     if (!application) {
       sendError(res, 'Application not found', 404);
@@ -104,43 +119,54 @@ export const scheduleInterview = async (req: Request, res: Response, next: NextF
       application.candidate.sourcingRecruiterId ||
       ((req.user?.role === 'RECRUITER' || req.user?.role === 'FREELANCE_RECRUITER') ? req.user.userId : null);
 
-    const interview = await prisma.$transaction(async (tx) => {
-      const created = await tx.interview.create({
-        data: {
-          applicationId: data.applicationId,
+    const interview: any = useFirestore
+      ? await scheduleFirestoreInterviewAtomic({
+          application,
           roundName: data.roundName,
           scheduledAt: scheduledDate,
           interviewerName: data.interviewerName,
           meetingLink: data.meetingLink,
-          status: 'SCHEDULED',
-        },
-      });
+          notes: data.notes,
+          actorUserId: req.user?.userId || null,
+          effectiveRecruiterId,
+        })
+      : await prisma.$transaction(async (tx) => {
+          const created = await tx.interview.create({
+            data: {
+              applicationId: data.applicationId,
+              roundName: data.roundName,
+              scheduledAt: scheduledDate,
+              interviewerName: data.interviewerName,
+              meetingLink: data.meetingLink,
+              status: 'SCHEDULED',
+            },
+          });
 
-      await tx.application.update({
-        where: { id: application.id },
-        data: { stage: 'INTERVIEW', recruiterId: effectiveRecruiterId },
-      });
+          await tx.application.update({
+            where: { id: application.id },
+            data: { stage: 'INTERVIEW', recruiterId: effectiveRecruiterId },
+          });
 
-      await tx.candidate.update({
-        where: { id: application.candidateId },
-        data: { status: 'INTERVIEW' },
-      });
+          await tx.candidate.update({
+            where: { id: application.candidateId },
+            data: { status: 'INTERVIEW' },
+          });
 
-      await tx.candidateActivity.create({
-        data: {
-          candidateId: application.candidateId,
-          userId: req.user?.userId || null,
-          recruiterId: effectiveRecruiterId,
-          applicationId: application.id,
-          jobId: application.jobId,
-          action: 'INTERVIEW_SCHEDULED',
-          notes: data.notes || null,
-          metadata: { interviewId: created.id, roundName: data.roundName },
-        },
-      });
+          await tx.candidateActivity.create({
+            data: {
+              candidateId: application.candidateId,
+              userId: req.user?.userId || null,
+              recruiterId: effectiveRecruiterId,
+              applicationId: application.id,
+              jobId: application.jobId,
+              action: 'INTERVIEW_SCHEDULED',
+              notes: data.notes || null,
+              metadata: { interviewId: created.id, roundName: data.roundName },
+            },
+          });
 
-      return created;
-    });
+          return created;
+        });
 
     const companyName = (application.job as any)?.client?.companyName || 'Orrica Edge Partner';
     sendInterviewScheduledEmailAsync(
@@ -173,25 +199,28 @@ export const updateInterviewStatus = async (req: Request, res: Response, next: N
   try {
     const { id } = req.params;
     const data = updateInterviewSchema.parse(req.body);
-    const existing = await prisma.interview.findUnique({
-      where: { id },
-      include: {
-        application: {
-          select: {
-            id: true,
-            recruiterId: true,
-            teamLeaderId: true,
-            candidate: {
+    const useFirestore = shouldReadFromFirestore('interviews');
+    const existing: any = useFirestore
+      ? await findFirestoreInterviewWithApplication(id)
+      : await prisma.interview.findUnique({
+          where: { id },
+          include: {
+            application: {
               select: {
-                ownerRecruiterId: true,
-                sourcingRecruiterId: true,
+                id: true,
+                recruiterId: true,
                 teamLeaderId: true,
+                candidate: {
+                  select: {
+                    ownerRecruiterId: true,
+                    sourcingRecruiterId: true,
+                    teamLeaderId: true,
+                  },
+                },
               },
             },
           },
-        },
-      },
-    });
+        });
 
     if (!existing) {
       sendError(res, 'Interview not found', 404);
@@ -204,14 +233,20 @@ export const updateInterviewStatus = async (req: Request, res: Response, next: N
       return;
     }
 
-    const updated = await prisma.interview.update({
-      where: { id },
-      data: {
-        status: data.status,
-        feedbackRating: data.feedbackRating,
-        feedbackNotes: data.feedbackNotes,
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreInterviewRecord(id, {
+          status: data.status,
+          feedbackRating: data.feedbackRating,
+          feedbackNotes: data.feedbackNotes,
+        })
+      : await prisma.interview.update({
+          where: { id },
+          data: {
+            status: data.status,
+            feedbackRating: data.feedbackRating,
+            feedbackNotes: data.feedbackNotes,
+          },
+        });
 
     await logAudit({
       req,
