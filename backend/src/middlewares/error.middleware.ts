@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
 import { Prisma } from '@prisma/client';
+import { FirestoreHttpError } from '../repositories/firestoreCoreRepository';
 
 export const errorHandler = (
   err: any,
@@ -32,6 +33,43 @@ export const errorHandler = (
         code: 'VALIDATION_FAILED',
         message: 'Request payload validation failed.',
         details,
+      },
+    });
+    return;
+  }
+
+  // 1b. Firestore Repository HTTP & gRPC Errors
+  if (err instanceof FirestoreHttpError) {
+    res.status(err.statusCode).json({
+      success: false,
+      message: err.message,
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+    return;
+  }
+
+  if (err?.code === 6 || err?.code === 'already-exists' || err?.code === 'ALREADY_EXISTS') {
+    res.status(409).json({
+      success: false,
+      message: 'A record with this unique value already exists.',
+      error: {
+        code: 'UNIQUE_CONSTRAINT_VIOLATION',
+        message: 'A record with this unique value already exists.',
+      },
+    });
+    return;
+  }
+
+  if (err?.code === 10 || err?.code === 'aborted' || err?.code === 'ABORTED') {
+    res.status(409).json({
+      success: false,
+      message: 'Concurrent modification detected. Please retry your request.',
+      error: {
+        code: 'TRANSACTION_CONFLICT',
+        message: 'Concurrent modification detected. Please retry your request.',
       },
     });
     return;

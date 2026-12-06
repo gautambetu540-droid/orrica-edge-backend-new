@@ -1,5 +1,7 @@
 import { prisma } from '../prisma/client';
 import { normalizeIndianPhone } from '../utils/phone';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreDuplicateCandidateRecord } from '../repositories/firestoreRecruitmentRepository';
 
 export interface DuplicateCheckInput {
   phone?: string | null;
@@ -86,28 +88,34 @@ export async function findDuplicateCandidate(
     whereClause.id = { not: input.excludeCandidateId };
   }
 
-  const candidate = await prisma.candidate.findFirst({
-    where: whereClause,
-    include: {
-      sourcingRecruiter: {
-        select: { id: true, fullName: true, email: true },
-      },
-      teamLeader: {
-        select: { id: true, fullName: true, email: true },
-      },
-      ownerRecruiter: {
-        select: { id: true, fullName: true, email: true },
-      },
-      applications: {
-        orderBy: { appliedDate: 'desc' },
+  const candidate: any = shouldReadFromFirestore('candidates')
+    ? await findFirestoreDuplicateCandidateRecord({
+        email: rawEmail,
+        phone: normalizedPhone,
+        excludeCandidateId: input.excludeCandidateId,
+      })
+    : await prisma.candidate.findFirst({
+        where: whereClause,
         include: {
-          job: {
-            select: { id: true, jobCode: true, title: true, department: true },
+          sourcingRecruiter: {
+            select: { id: true, fullName: true, email: true },
+          },
+          teamLeader: {
+            select: { id: true, fullName: true, email: true },
+          },
+          ownerRecruiter: {
+            select: { id: true, fullName: true, email: true },
+          },
+          applications: {
+            orderBy: { appliedDate: 'desc' },
+            include: {
+              job: {
+                select: { id: true, jobCode: true, title: true, department: true },
+              },
+            },
           },
         },
-      },
-    },
-  });
+      });
 
   if (!candidate) {
     return {
@@ -136,7 +144,7 @@ export async function findDuplicateCandidate(
   const hasAlreadyAppliedToJob = Boolean(
     input.targetJobId &&
       candidate.applications &&
-      candidate.applications.some((app) => app.jobId === input.targetJobId)
+      candidate.applications.some((app: any) => app.jobId === input.targetJobId)
   );
 
   const sourcingRecruiterName =

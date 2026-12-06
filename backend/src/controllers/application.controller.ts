@@ -9,6 +9,15 @@ import { logAudit } from '../services/audit.service';
 import { generateCandidateCode, generateApplicationCode } from '../utils/codeGenerators';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { createNotifications } from '../services/notification.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreApplicationWithCandidateAndJob,
+  findFirestorePublishedJobById,
+  listFirestoreActiveAdminUserIds,
+  listFirestoreApplications,
+  submitFirestoreJobApplication,
+  updateFirestoreApplicationStageAtomic,
+} from '../repositories/firestoreRecruitmentRepository';
 
 const applySchema = z.object({
   jobId: z.string().uuid(),
@@ -51,23 +60,27 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
   try {
     const data = applySchema.parse(req.body);
 
+    const useFirestore = shouldReadFromFirestore('applications');
+
     // Verify target job exists and is open
-    const job = await prisma.job.findUnique({
-      where: { id: data.jobId, status: 'PUBLISHED' },
-      select: {
-        id: true,
-        status: true,
-        title: true,
-        jobCode: true,
-        skills: true,
-        experienceMin: true,
-        experienceMax: true,
-        location: true,
-        workMode: true,
-        languages: true,
-        createdById: true,
-      },
-    });
+    const job: any = useFirestore
+      ? await findFirestorePublishedJobById(data.jobId)
+      : await prisma.job.findUnique({
+          where: { id: data.jobId, status: 'PUBLISHED' },
+          select: {
+            id: true,
+            status: true,
+            title: true,
+            jobCode: true,
+            skills: true,
+            experienceMin: true,
+            experienceMax: true,
+            location: true,
+            workMode: true,
+            languages: true,
+            createdById: true,
+          },
+        });
 
     if (!job) {
       sendError(res, 'Target job opening is unavailable or closed.', 404);
@@ -104,146 +117,164 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
     const notice = data.noticePeriod ? String(data.noticePeriod) : (data.noticePeriodDays ? `${data.noticePeriodDays} Days` : null);
 
     // Atomic transaction for Candidate upsert and Application creation
-    const { candidate, application } = await prisma.$transaction(async (tx) => {
-      // Upsert candidate
-      const existingCandidate = await tx.candidate.findUnique({
-        where: { email: data.email.toLowerCase() },
-        select: {
-          id: true,
-          candidateCode: true,
-          resumeUrl: true,
-          sourcingRecruiterId: true,
-          teamLeaderId: true,
-        },
-      });
-
-      let generatedCandidateCode = existingCandidate?.candidateCode;
-      if (!generatedCandidateCode) {
-        generatedCandidateCode = await generateCandidateCode(tx);
-      }
-
-      const cand = await tx.candidate.upsert({
-        where: { email: data.email.toLowerCase() },
-        update: {
-          name: candidateName,
-          fullName: candidateName,
-          phone: data.phone,
-          currentLocation: candidateLocation,
-          location: candidateLocation,
-          skills: data.skills,
-          languages: data.languages,
-          ...(uploadResult ? { resumeUrl: uploadResult.fileUrl } : {}),
-          totalExperience: experience,
-          experienceYears: experience,
-          currentCompany: data.currentCompany,
-          currentDesignation: data.currentDesignation,
-          currentSalary: currSal,
-          expectedSalary: expSal,
-          currentCtc: currSal,
-          expectedCtc: expSal,
-          noticePeriod: notice,
-          noticePeriodDays: data.noticePeriodDays,
-          highestQualification: qual,
-          education: qual,
-          source: data.source || 'Website Direct',
-          notes: data.notes,
-        },
-        create: {
-          candidateCode: generatedCandidateCode,
-          name: candidateName,
-          fullName: candidateName,
-          email: data.email.toLowerCase(),
-          phone: data.phone,
-          currentLocation: candidateLocation,
-          location: candidateLocation,
-          skills: data.skills,
-          languages: data.languages,
-          resumeUrl: uploadResult?.fileUrl || '',
-          totalExperience: experience,
-          experienceYears: experience,
-          currentCompany: data.currentCompany,
-          currentDesignation: data.currentDesignation,
-          currentSalary: currSal,
-          expectedSalary: expSal,
-          currentCtc: currSal,
-          expectedCtc: expSal,
-          noticePeriod: notice,
-          noticePeriodDays: data.noticePeriodDays,
-          highestQualification: qual,
-          education: qual,
-          source: data.source || 'Website Direct',
-          notes: data.notes,
-          status: 'Submitted',
-        },
-      });
-
-      // Prevent duplicate application for the same job
-      const existingApp = await tx.application.findUnique({
-        where: {
-          jobId_candidateId: {
-            jobId: job.id,
-            candidateId: cand.id,
-          },
-        },
-      });
-
-      if (existingApp) {
-        throw new Error('DUPLICATE_APPLICATION');
-      }
-
-      // Generate Application Code APP-XXXXXX
-      const applicationCode = await generateApplicationCode(tx);
-
-      // Create application with PENDING_TL_REVIEW status and pod linkage
-      const app = await tx.application.create({
-        data: {
-          applicationCode,
-          jobId: job.id,
-          candidateId: cand.id,
-          recruiterId: cand.sourcingRecruiterId || cand.ownerRecruiterId || null,
-          teamLeaderId: cand.teamLeaderId || null,
-          status: 'Submitted',
-          stage: 'APPLIED',
-          reviewStatus: 'PENDING_TL_REVIEW',
-          appliedDate: new Date(),
-          atsScore: atsMatch.score,
-          matchReason: atsMatch.matchReason,
-          missingSkills: atsMatch.missingSkills,
-          timeline: [
-            {
-              stage: 'Submitted',
-              timestamp: new Date().toISOString(),
-              action: 'Application submitted online',
+    const { candidate, application }: { candidate: any; application: any } = useFirestore
+      ? await submitFirestoreJobApplication({
+          job,
+          data,
+          candidateName,
+          candidateLocation,
+          qual,
+          currSal,
+          expSal,
+          notice,
+          experience,
+          uploadUrl: uploadResult?.fileUrl || null,
+          atsMatch,
+        })
+      : await prisma.$transaction(async (tx) => {
+          // Upsert candidate
+          const existingCandidate = await tx.candidate.findUnique({
+            where: { email: data.email.toLowerCase() },
+            select: {
+              id: true,
+              candidateCode: true,
+              resumeUrl: true,
+              sourcingRecruiterId: true,
+              teamLeaderId: true,
             },
-          ],
-        },
-      });
+          });
 
-      // Audit Timeline
-      await logCandidateTimeline({
-        candidateId: cand.id,
-        applicationId: app.id,
-        action: 'Application Submitted',
-        newStatus: 'Submitted',
-        remarks: `Candidate applied online for ${job.title} (${app.applicationCode})`,
-        client: tx,
-      });
+          let generatedCandidateCode = existingCandidate?.candidateCode;
+          if (!generatedCandidateCode) {
+            generatedCandidateCode = await generateCandidateCode(tx);
+          }
 
-      return { candidate: cand, application: app };
-    });
+          const cand = await tx.candidate.upsert({
+            where: { email: data.email.toLowerCase() },
+            update: {
+              name: candidateName,
+              fullName: candidateName,
+              phone: data.phone,
+              currentLocation: candidateLocation,
+              location: candidateLocation,
+              skills: data.skills,
+              languages: data.languages,
+              ...(uploadResult ? { resumeUrl: uploadResult.fileUrl } : {}),
+              totalExperience: experience,
+              experienceYears: experience,
+              currentCompany: data.currentCompany,
+              currentDesignation: data.currentDesignation,
+              currentSalary: currSal,
+              expectedSalary: expSal,
+              currentCtc: currSal,
+              expectedCtc: expSal,
+              noticePeriod: notice,
+              noticePeriodDays: data.noticePeriodDays,
+              highestQualification: qual,
+              education: qual,
+              source: data.source || 'Website Direct',
+              notes: data.notes,
+            },
+            create: {
+              candidateCode: generatedCandidateCode,
+              name: candidateName,
+              fullName: candidateName,
+              email: data.email.toLowerCase(),
+              phone: data.phone,
+              currentLocation: candidateLocation,
+              location: candidateLocation,
+              skills: data.skills,
+              languages: data.languages,
+              resumeUrl: uploadResult?.fileUrl || '',
+              totalExperience: experience,
+              experienceYears: experience,
+              currentCompany: data.currentCompany,
+              currentDesignation: data.currentDesignation,
+              currentSalary: currSal,
+              expectedSalary: expSal,
+              currentCtc: currSal,
+              expectedCtc: expSal,
+              noticePeriod: notice,
+              noticePeriodDays: data.noticePeriodDays,
+              highestQualification: qual,
+              education: qual,
+              source: data.source || 'Website Direct',
+              notes: data.notes,
+              status: 'Submitted',
+            },
+          });
+
+          // Prevent duplicate application for the same job
+          const existingApp = await tx.application.findUnique({
+            where: {
+              jobId_candidateId: {
+                jobId: job.id,
+                candidateId: cand.id,
+              },
+            },
+          });
+
+          if (existingApp) {
+            throw new Error('DUPLICATE_APPLICATION');
+          }
+
+          // Generate Application Code APP-XXXXXX
+          const applicationCode = await generateApplicationCode(tx);
+
+          // Create application with PENDING_TL_REVIEW status and pod linkage
+          const app = await tx.application.create({
+            data: {
+              applicationCode,
+              jobId: job.id,
+              candidateId: cand.id,
+              recruiterId: cand.sourcingRecruiterId || cand.ownerRecruiterId || null,
+              teamLeaderId: cand.teamLeaderId || null,
+              status: 'Submitted',
+              stage: 'APPLIED',
+              reviewStatus: 'PENDING_TL_REVIEW',
+              appliedDate: new Date(),
+              atsScore: atsMatch.score,
+              matchReason: atsMatch.matchReason,
+              missingSkills: atsMatch.missingSkills,
+              timeline: [
+                {
+                  stage: 'Submitted',
+                  timestamp: new Date().toISOString(),
+                  action: 'Application submitted online',
+                },
+              ],
+            },
+          });
+
+          // Audit Timeline
+          await logCandidateTimeline({
+            candidateId: cand.id,
+            applicationId: app.id,
+            action: 'Application Submitted',
+            newStatus: 'Submitted',
+            remarks: `Candidate applied online for ${job.title} (${app.applicationCode})`,
+            client: tx,
+          });
+
+          return { candidate: cand, application: app };
+        });
 
     // Notify all active Admins & relevant recruiters of new candidate application
     try {
-      const adminUsers = await prisma.user.findMany({
-        where: {
-          role: { in: ['ADMIN', 'SUPER_ADMIN'] },
-          isActive: true,
-        },
-        select: { id: true },
-      });
+      const adminUserIds = useFirestore
+        ? await listFirestoreActiveAdminUserIds()
+        : (
+            await prisma.user.findMany({
+              where: {
+                role: { in: ['ADMIN', 'SUPER_ADMIN'] },
+                isActive: true,
+              },
+              select: { id: true },
+            })
+          ).map((a) => a.id);
 
       const userIdsToNotify = new Set<string>();
-      adminUsers.forEach((admin) => userIdsToNotify.add(admin.id));
+      adminUserIds.forEach((id) => userIdsToNotify.add(id));
       if (job.createdById) userIdsToNotify.add(job.createdById);
       if (candidate.ownerRecruiterId) userIdsToNotify.add(candidate.ownerRecruiterId);
       if (candidate.sourcingRecruiterId) userIdsToNotify.add(candidate.sourcingRecruiterId);
@@ -316,6 +347,33 @@ export const getApplications = async (req: Request, res: Response, next: NextFun
 
     const pageNum = Math.max(1, parseInt(page as string, 10));
     const limitNum = Math.min(100, Math.max(1, parseInt(limit as string, 10)));
+
+    if (shouldReadFromFirestore('applications')) {
+      const { applications, total } = await listFirestoreApplications({
+        jobId: jobId ? String(jobId) : undefined,
+        stage: stage ? String(stage) : undefined,
+        status: status ? String(status) : undefined,
+        reviewStatus: reviewStatus ? String(reviewStatus) : undefined,
+        recruiterId: recruiterId ? String(recruiterId) : undefined,
+        teamLeaderId: teamLeaderId ? String(teamLeaderId) : undefined,
+        search: search ? String(search) : undefined,
+        pageNum,
+        limitNum,
+        user: req.user,
+      });
+
+      sendSuccess(res, {
+        applications,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      });
+      return;
+    }
+
     const skip = (pageNum - 1) * limitNum;
     const filters: any[] = [];
 
@@ -476,22 +534,26 @@ export const updateApplicationStage = async (req: Request, res: Response, next: 
       return;
     }
 
-    const application = await prisma.application.findUnique({
-      where: { id },
-      include: {
-        candidate: {
-          select: {
-            id: true,
-            candidateCode: true,
-            fullName: true,
-            sourcingRecruiterId: true,
-            teamLeaderId: true,
-            ownerRecruiterId: true,
+    const useFirestore = shouldReadFromFirestore('applications');
+
+    const application: any = useFirestore
+      ? await findFirestoreApplicationWithCandidateAndJob(id)
+      : await prisma.application.findUnique({
+          where: { id },
+          include: {
+            candidate: {
+              select: {
+                id: true,
+                candidateCode: true,
+                fullName: true,
+                sourcingRecruiterId: true,
+                teamLeaderId: true,
+                ownerRecruiterId: true,
+              },
+            },
+            job: { select: { id: true, title: true } },
           },
-        },
-        job: { select: { id: true, title: true } },
-      },
-    });
+        });
 
     if (!application) {
       sendError(res, 'Application not found', 404);
@@ -558,64 +620,79 @@ export const updateApplicationStage = async (req: Request, res: Response, next: 
       return 'APPLIED';
     };
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const nextApplication = await tx.application.update({
-        where: { id },
-        data: {
-          status: String(stage),
-          stage: mapStageToEnum(String(stage)) as any,
+    const updated: any = useFirestore
+      ? await updateFirestoreApplicationStageAtomic({
+          application,
+          stageString: String(stage),
+          enumStage: mapStageToEnum(String(stage)),
           rejectionReason: String(stage).toUpperCase() === 'REJECTED' ? rejectionReason || null : null,
           internalNotes: existingNotes,
           timeline,
-        },
-      });
+          previousStatus,
+          note: note ? String(note) : undefined,
+          actorUserId: req.user?.userId || null,
+          actorEmail: req.user?.email,
+          actorRole: req.user?.role,
+          isAdmin,
+        })
+      : await prisma.$transaction(async (tx) => {
+          const nextApplication = await tx.application.update({
+            where: { id },
+            data: {
+              status: String(stage),
+              stage: mapStageToEnum(String(stage)) as any,
+              rejectionReason: String(stage).toUpperCase() === 'REJECTED' ? rejectionReason || null : null,
+              internalNotes: existingNotes,
+              timeline,
+            },
+          });
 
-      await tx.candidate.update({
-        where: { id: application.candidateId },
-        data: { status: String(stage) },
-      });
+          await tx.candidate.update({
+            where: { id: application.candidateId },
+            data: { status: String(stage) },
+          });
 
-      // Audit Timeline Logging
-      await logCandidateTimeline({
-        candidateId: application.candidateId,
-        applicationId: application.id,
-        userId: req.user?.userId || null,
-        userName: req.user?.email,
-        userRole: req.user?.role,
-        action: 'Stage Changed',
-        previousStatus,
-        newStatus: String(stage),
-        remarks: note || `Candidate stage moved to ${String(stage)} by ${req.user?.email || 'User'}`,
-        client: tx,
-      });
+          // Audit Timeline Logging
+          await logCandidateTimeline({
+            candidateId: application.candidateId,
+            applicationId: application.id,
+            userId: req.user?.userId || null,
+            userName: req.user?.email,
+            userRole: req.user?.role,
+            action: 'Stage Changed',
+            previousStatus,
+            newStatus: String(stage),
+            remarks: note || `Candidate stage moved to ${String(stage)} by ${req.user?.email || 'User'}`,
+            client: tx,
+          });
 
-      await tx.candidateActivity.create({
-        data: {
-          candidateId: application.candidateId,
-          userId: req.user?.userId || null,
-          recruiterId: application.recruiterId,
-          applicationId: application.id,
-          jobId: application.jobId,
-          action:
-            String(stage).toUpperCase() === 'SELECTED'
-              ? 'SELECTED'
-              : String(stage).toUpperCase() === 'JOINED'
-                ? 'JOINED'
-                : String(stage).toUpperCase() === 'REJECTED'
-                  ? 'REJECTED'
-                  : 'STATUS_UPDATED',
-          notes: note || null,
-          metadata: {
-            previousStage: application.stage,
-            newStage: String(stage),
-            updatedBy: req.user?.userId || null,
-            adminOverride: isAdmin,
-          },
-        },
-      });
+          await tx.candidateActivity.create({
+            data: {
+              candidateId: application.candidateId,
+              userId: req.user?.userId || null,
+              recruiterId: application.recruiterId,
+              applicationId: application.id,
+              jobId: application.jobId,
+              action:
+                String(stage).toUpperCase() === 'SELECTED'
+                  ? 'SELECTED'
+                  : String(stage).toUpperCase() === 'JOINED'
+                    ? 'JOINED'
+                    : String(stage).toUpperCase() === 'REJECTED'
+                      ? 'REJECTED'
+                      : 'STATUS_UPDATED',
+              notes: note || null,
+              metadata: {
+                previousStage: application.stage,
+                newStage: String(stage),
+                updatedBy: req.user?.userId || null,
+                adminOverride: isAdmin,
+              },
+            },
+          });
 
-      return nextApplication;
-    });
+          return nextApplication;
+        });
 
     await logAudit({
       req,

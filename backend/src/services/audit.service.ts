@@ -1,5 +1,7 @@
 import { Request } from 'express';
 import { prisma } from '../prisma/client';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { createFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
 
 export interface RecordAuditOptions {
   req?: Request;
@@ -21,6 +23,21 @@ export const logAudit = async (options: RecordAuditOptions): Promise<void> => {
   const userAgent = req?.headers['user-agent'] || null;
 
   try {
+    if (shouldReadFromFirestore('auditLogs')) {
+      await createFirestoreModelDoc('auditLog', {
+        userId: resolvedUserId,
+        action,
+        module,
+        entity,
+        entityId,
+        oldValue: oldValue ? oldValue : null,
+        newValue: newValue ? newValue : (details ? details : null),
+        ipAddress: typeof ipAddress === 'string' ? ipAddress : null,
+        userAgent,
+      });
+      return;
+    }
+
     await prisma.auditLog.create({
       data: {
         userId: resolvedUserId,

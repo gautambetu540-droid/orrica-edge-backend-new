@@ -1,0 +1,36 @@
+name: Firestore migration CI
+on:
+  push:
+    branches: [feature/firestore-migration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/test
+      JWT_ACCESS_SECRET: ci-only-not-a-production-secret-123456
+      JWT_REFRESH_SECRET: ci-only-not-a-production-secret-654321
+      NODE_ENV: test
+      FIREBASE_PROJECT_ID: demo-orrica-create-test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx tsc --noEmit
+      - run: npx tsx src/scripts/test-firestore-read-repository.ts
+      - run: |
+          echo '{"emulators":{"firestore":{"host":"127.0.0.1","port":8080},"ui":{"enabled":false}}}' > /tmp/orrica-firebase-ci.json
+          npx --yes firebase-tools@14 emulators:exec --config /tmp/orrica-firebase-ci.json --only firestore --project demo-orrica-create-test "npx tsx src/scripts/test-firestore-create-repository.ts && npx tsx src/scripts/test-firestore-replace-repository.ts && npx tsx src/scripts/test-firestore-delete-repository.ts && npx tsx src/scripts/test-firestore-recruiter-job-repository.ts"

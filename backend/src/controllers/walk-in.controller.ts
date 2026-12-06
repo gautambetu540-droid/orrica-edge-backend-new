@@ -6,6 +6,20 @@ import { logCandidateTimeline } from '../services/timeline.service';
 import { formatCandidateGreetingName, formatCandidateGreeting } from '../utils/nameFormatter';
 import { formatWalkInDate, formatReadableInterviewDate } from '../utils/dateFormatter';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findByUniqueField,
+  updateFirestoreModelDoc,
+} from '../repositories/firestoreCoreRepository';
+import {
+  addFirestoreCandidateActivity,
+  findFirestoreCandidateBasicByIdentifier,
+  findFirestoreJobByIdOrCode,
+  findRecentFirestoreWalkInActivity,
+  hydrateFirestoreCandidate,
+  listFirestoreWalkInSessionJobs,
+  upsertFirestoreSystemUniversalForm,
+} from '../repositories/firestoreCandidateRepository';
 
 export interface DecodedTokenPayload {
   candidateId: string;
@@ -62,26 +76,40 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
 
     const { candidateId, jobId: tokenJobId, applicationId: tokenAppId, sessionId: tokenSessionId } = parseWalkInToken(rawToken);
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: candidateId },
-          { candidateCode: candidateId },
-          { id: rawToken },
-          { candidateCode: rawToken },
-        ],
-      },
-      include: {
-        applications: {
-          include: {
-            job: {
-              include: { client: true },
-            },
-          },
-          orderBy: { appliedDate: 'desc' },
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let candidate: any = null;
+    if (useFirestore) {
+      const baseCand =
+        (await findFirestoreCandidateBasicByIdentifier(candidateId)) ||
+        (rawToken !== candidateId ? await findFirestoreCandidateBasicByIdentifier(rawToken) : null);
+      if (baseCand) {
+        candidate = await hydrateFirestoreCandidate(baseCand, {
+          includeApplications: true,
+          includeJobClient: true,
+        });
+      }
+    } else {
+      candidate = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: candidateId },
+            { candidateCode: candidateId },
+            { id: rawToken },
+            { candidateCode: rawToken },
+          ],
         },
-      },
-    });
+        include: {
+          applications: {
+            include: {
+              job: {
+                include: { client: true },
+              },
+            },
+            orderBy: { appliedDate: 'desc' },
+          },
+        },
+      });
+    }
 
     if (!candidate) {
       sendError(res, 'Walk-in invitation not found or link has expired', 404);
@@ -91,31 +119,37 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
     // Match exact application based on token signature or candidate activity history
     let application: any = null;
     if (tokenAppId && candidate.applications.length > 0) {
-      application = candidate.applications.find((app) => app.id === tokenAppId);
+      application = candidate.applications.find((app: any) => app.id === tokenAppId);
     }
     if (!application && tokenJobId && candidate.applications.length > 0) {
       application = candidate.applications.find(
-        (app) => app.jobId === tokenJobId || app.job?.id === tokenJobId || app.job?.jobCode === tokenJobId
+        (app: any) => app.jobId === tokenJobId || app.job?.id === tokenJobId || app.job?.jobCode === tokenJobId
       );
     }
     if (!application && (candidate as any).targetJobId && candidate.applications.length > 0) {
       application = candidate.applications.find(
-        (app) => app.jobId === (candidate as any).targetJobId || app.job?.id === (candidate as any).targetJobId
+        (app: any) => app.jobId === (candidate as any).targetJobId || app.job?.id === (candidate as any).targetJobId
       );
     }
     if (!application && candidate.applications.length > 1) {
-      const recentActivity = await prisma.candidateActivity.findFirst({
-        where: {
-          candidateId: candidate.id,
-          action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
+      const recentActivity = useFirestore
+        ? await findRecentFirestoreWalkInActivity(candidate.id, [
+            'WALK_IN_INVITATION_SENT',
+            'WALK_IN_EMAIL_RESENT',
+            'WALK_IN_SCHEDULED',
+          ])
+        : await prisma.candidateActivity.findFirst({
+            where: {
+              candidateId: candidate.id,
+              action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
+            },
+            orderBy: { createdAt: 'desc' },
+          });
       if (recentActivity?.metadata) {
         const meta = recentActivity.metadata as any;
         if (meta.jobId) {
           application = candidate.applications.find(
-            (app) => app.jobId === meta.jobId || app.job?.id === meta.jobId
+            (app: any) => app.jobId === meta.jobId || app.job?.id === meta.jobId
           );
         }
       }
@@ -128,13 +162,19 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
     const greetingName = formatCandidateGreetingName(candidate);
 
     // 1. Fetch latest candidate activity to get the ACTUAL invitation details dispatched
-    const recentActivity = await prisma.candidateActivity.findFirst({
-      where: {
-        candidateId: candidate.id,
-        action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const recentActivity = useFirestore
+      ? await findRecentFirestoreWalkInActivity(candidate.id, [
+          'WALK_IN_INVITATION_SENT',
+          'WALK_IN_EMAIL_RESENT',
+          'WALK_IN_SCHEDULED',
+        ])
+      : await prisma.candidateActivity.findFirst({
+          where: {
+            candidateId: candidate.id,
+            action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
     const activityMeta = (recentActivity?.metadata as any) || {};
 
     // 2. Resolve target session / location ID
@@ -287,26 +327,40 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
 
     const { candidateId, jobId: tokenJobId, applicationId: tokenAppId, sessionId: tokenSessionId } = parseWalkInToken(rawToken);
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: candidateId },
-          { candidateCode: candidateId },
-          { id: rawToken },
-          { candidateCode: rawToken },
-        ],
-      },
-      include: {
-        applications: {
-          include: {
-            job: {
-              include: { client: true },
-            },
-          },
-          orderBy: { appliedDate: 'desc' },
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let candidate: any = null;
+    if (useFirestore) {
+      const baseCand =
+        (await findFirestoreCandidateBasicByIdentifier(candidateId)) ||
+        (rawToken !== candidateId ? await findFirestoreCandidateBasicByIdentifier(rawToken) : null);
+      if (baseCand) {
+        candidate = await hydrateFirestoreCandidate(baseCand, {
+          includeApplications: true,
+          includeJobClient: true,
+        });
+      }
+    } else {
+      candidate = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: candidateId },
+            { candidateCode: candidateId },
+            { id: rawToken },
+            { candidateCode: rawToken },
+          ],
         },
-      },
-    });
+        include: {
+          applications: {
+            include: {
+              job: {
+                include: { client: true },
+              },
+            },
+            orderBy: { appliedDate: 'desc' },
+          },
+        },
+      });
+    }
 
     if (!candidate) {
       sendError(res, 'Walk-in invitation not found', 404);
@@ -316,31 +370,37 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
     // Match exact application based on token signature or candidate activity history
     let application: any = null;
     if (tokenAppId && candidate.applications.length > 0) {
-      application = candidate.applications.find((app) => app.id === tokenAppId);
+      application = candidate.applications.find((app: any) => app.id === tokenAppId);
     }
     if (!application && tokenJobId && candidate.applications.length > 0) {
       application = candidate.applications.find(
-        (app) => app.jobId === tokenJobId || app.job?.id === tokenJobId || app.job?.jobCode === tokenJobId
+        (app: any) => app.jobId === tokenJobId || app.job?.id === tokenJobId || app.job?.jobCode === tokenJobId
       );
     }
     if (!application && (candidate as any).targetJobId && candidate.applications.length > 0) {
       application = candidate.applications.find(
-        (app) => app.jobId === (candidate as any).targetJobId || app.job?.id === (candidate as any).targetJobId
+        (app: any) => app.jobId === (candidate as any).targetJobId || app.job?.id === (candidate as any).targetJobId
       );
     }
     if (!application && candidate.applications.length > 1) {
-      const recentActivity = await prisma.candidateActivity.findFirst({
-        where: {
-          candidateId: candidate.id,
-          action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
+      const recentActivity = useFirestore
+        ? await findRecentFirestoreWalkInActivity(candidate.id, [
+            'WALK_IN_INVITATION_SENT',
+            'WALK_IN_EMAIL_RESENT',
+            'WALK_IN_SCHEDULED',
+          ])
+        : await prisma.candidateActivity.findFirst({
+            where: {
+              candidateId: candidate.id,
+              action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
+            },
+            orderBy: { createdAt: 'desc' },
+          });
       if (recentActivity?.metadata) {
         const meta = recentActivity.metadata as any;
         if (meta.jobId) {
           application = candidate.applications.find(
-            (app) => app.jobId === meta.jobId || app.job?.id === meta.jobId
+            (app: any) => app.jobId === meta.jobId || app.job?.id === meta.jobId
           );
         }
       }
@@ -356,13 +416,19 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
     const greetingName = formatCandidateGreetingName(candidate);
 
     // Resolve the exact walk-in invitation venue from recent candidate activity or location
-    const recentActivity = await prisma.candidateActivity.findFirst({
-      where: {
-        candidateId: candidate.id,
-        action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const recentActivity = useFirestore
+      ? await findRecentFirestoreWalkInActivity(candidate.id, [
+          'WALK_IN_INVITATION_SENT',
+          'WALK_IN_EMAIL_RESENT',
+          'WALK_IN_SCHEDULED',
+        ])
+      : await prisma.candidateActivity.findFirst({
+          where: {
+            candidateId: candidate.id,
+            action: { in: ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'] },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
     const activityMeta = (recentActivity?.metadata as any) || {};
 
     const targetSessionId = tokenSessionId || activityMeta.sessionId || (candidate as any).walkInSessionId;
@@ -446,23 +512,39 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
     }
 
     // Persist update (idempotent for repeated submissions)
-    const updated = await prisma.candidate.update({
-      where: { id: candidate.id },
-      data: {
-        walkInStatus: newWalkInStatus,
-        walkInResponse: newWalkInResponse,
-        feedback: comment || reason || candidate.feedback,
-        nextActionRemarks:
-          action === 'RESCHEDULE' && preferredDate
-            ? ('Candidate requested reschedule to ' + preferredDate + '. ' + (comment || '')).trim()
-            : undefined,
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreModelDoc(
+          'candidate',
+          String(candidate.id),
+          {
+            walkInStatus: newWalkInStatus,
+            walkInResponse: newWalkInResponse,
+            feedback: comment || reason || candidate.feedback,
+            ...(action === 'RESCHEDULE' && preferredDate
+              ? { nextActionRemarks: ('Candidate requested reschedule to ' + preferredDate + '. ' + (comment || '')).trim() }
+              : {}),
+          },
+          { skipUniqueFields: ['email', 'phone', 'candidateCode'] }
+        )
+      : await prisma.candidate.update({
+          where: { id: candidate.id },
+          data: {
+            walkInStatus: newWalkInStatus,
+            walkInResponse: newWalkInResponse,
+            feedback: comment || reason || candidate.feedback,
+            nextActionRemarks:
+              action === 'RESCHEDULE' && preferredDate
+                ? ('Candidate requested reschedule to ' + preferredDate + '. ' + (comment || '')).trim()
+                : undefined,
+          },
+        });
 
     // Record CandidateActivity
-    await prisma.candidateActivity.create({
-      data: {
+    if (useFirestore) {
+      await addFirestoreCandidateActivity({
         candidateId: candidate.id,
+        userId: null,
+        recruiterId: null,
         action: 'WALK_IN_' + action,
         notes: ('Candidate submitted ' + action + '. ' + (comment || reason || '')).trim(),
         metadata: {
@@ -475,8 +557,26 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
           sessionId: savedSession?.id || tokenSessionId,
           submittedAt: new Date().toISOString(),
         },
-      },
-    });
+      });
+    } else {
+      await prisma.candidateActivity.create({
+        data: {
+          candidateId: candidate.id,
+          action: 'WALK_IN_' + action,
+          notes: ('Candidate submitted ' + action + '. ' + (comment || reason || '')).trim(),
+          metadata: {
+            action,
+            preferredDate,
+            reason,
+            comment,
+            jobId: job?.id,
+            applicationId: application?.id,
+            sessionId: savedSession?.id || tokenSessionId,
+            submittedAt: new Date().toISOString(),
+          },
+        },
+      });
+    }
 
     // Audit Timeline
     await logCandidateTimeline({
@@ -545,16 +645,21 @@ export const getWalkInSessions = async (req: Request, res: Response, next: NextF
     const pageNum = page ? Math.max(1, parseInt(page as string, 10) || 1) : undefined;
     const limitNum = limit ? Math.min(200, Math.max(1, parseInt(limit as string, 10) || 50)) : undefined;
 
-    const jobs = await prisma.job.findMany({
-      where: {
-        status: { in: ['PUBLISHED', 'DRAFT', 'PAUSED'] },
-      },
-      include: { client: true },
-      orderBy: { createdAt: 'desc' },
-      ...(pageNum && limitNum ? { skip: (pageNum - 1) * limitNum, take: limitNum } : {}),
-    });
+    const resolvedJobs: any[] = shouldReadFromFirestore('jobs')
+      ? await (async () => {
+          const all = await listFirestoreWalkInSessionJobs({ statuses: ['PUBLISHED', 'DRAFT', 'PAUSED'] });
+          return pageNum && limitNum ? all.slice((pageNum - 1) * limitNum, pageNum * limitNum) : all;
+        })()
+      : await prisma.job.findMany({
+          where: {
+            status: { in: ['PUBLISHED', 'DRAFT', 'PAUSED'] },
+          },
+          include: { client: true },
+          orderBy: { createdAt: 'desc' },
+          ...(pageNum && limitNum ? { skip: (pageNum - 1) * limitNum, take: limitNum } : {}),
+        });
 
-    const sessions = jobs
+    const sessions = resolvedJobs
       .map((job) => {
         const hp = (job.hiringProcess as any) || {};
         if (hp.walkInSession && hp.walkInSession.venueName && hp.walkInSession.venueAddress) {
@@ -596,21 +701,27 @@ export const updateWalkInSession = async (req: Request, res: Response, next: Nex
       return;
     }
 
+    const useFirestoreJobs = shouldReadFromFirestore('jobs');
+
     // Locate job by ID or jobId in sessionData
     const targetJobId = sessionData.jobId || sessionIdOrJobId;
-    let job = await prisma.job.findFirst({
-      where: {
-        OR: [
-          { id: targetJobId },
-          { jobCode: targetJobId },
-        ],
-      },
-    });
+    let job: any = useFirestoreJobs
+      ? await findFirestoreJobByIdOrCode(targetJobId)
+      : await prisma.job.findFirst({
+          where: {
+            OR: [
+              { id: targetJobId },
+              { jobCode: targetJobId },
+            ],
+          },
+        });
 
     if (!job) {
-      const allJobs = await prisma.job.findMany({
-        select: { id: true, jobCode: true, title: true, hiringProcess: true },
-      });
+      const allJobs: any[] = useFirestoreJobs
+        ? await listFirestoreWalkInSessionJobs()
+        : await prisma.job.findMany({
+            select: { id: true, jobCode: true, title: true, hiringProcess: true },
+          });
       job = (allJobs.find((j) => {
         const hp = (j.hiringProcess as any) || {};
         return hp.walkInSession?.id === sessionIdOrJobId || hp.walkInSession?.id === sessionData.id;
@@ -656,12 +767,21 @@ export const updateWalkInSession = async (req: Request, res: Response, next: Nex
       walkInSession: updatedSession,
     };
 
-    await prisma.job.update({
-      where: { id: job.id },
-      data: {
-        hiringProcess: updatedHp,
-      },
-    });
+    if (useFirestoreJobs) {
+      await updateFirestoreModelDoc(
+        'job',
+        String(job.id),
+        { hiringProcess: updatedHp },
+        { skipUniqueFields: ['jobCode', 'slug'] }
+      );
+    } else {
+      await prisma.job.update({
+        where: { id: job.id },
+        data: {
+          hiringProcess: updatedHp,
+        },
+      });
+    }
 
     try {
       await logAudit({
@@ -802,9 +922,11 @@ export async function findWalkInLocationById(locationIdOrCity?: string): Promise
 
 async function getStoredLocations(): Promise<WalkInLocation[]> {
   try {
-    const record = await prisma.universalForm.findUnique({
-      where: { slug: 'system-walk-in-locations' },
-    });
+    const record: any = shouldReadFromFirestore('universalForms')
+      ? await findByUniqueField('universalForm', 'slug', 'system-walk-in-locations')
+      : await prisma.universalForm.findUnique({
+          where: { slug: 'system-walk-in-locations' },
+        });
     if (record && record.fields && typeof record.fields === 'object') {
       const f = record.fields as any;
       if (Array.isArray(f.locations) && f.locations.length > 0) {
@@ -833,6 +955,15 @@ async function getStoredLocations(): Promise<WalkInLocation[]> {
 async function saveStoredLocations(locations: WalkInLocation[]): Promise<void> {
   inMemoryLocations = locations;
   try {
+    if (shouldReadFromFirestore('universalForms')) {
+      await upsertFirestoreSystemUniversalForm('system-walk-in-locations', {
+        name: 'System Walk-in Locations',
+        description: 'Physical walk-in interview venues and hub locations',
+        fields: { locations },
+        isActive: true,
+      });
+      return;
+    }
     await prisma.universalForm.upsert({
       where: { slug: 'system-walk-in-locations' },
       update: {
@@ -1046,17 +1177,23 @@ export const deleteWalkInSession = async (req: Request, res: Response, next: Nex
       return;
     }
 
-    let job = await prisma.job.findFirst({
-      where: {
-        OR: [
-          { id: sessionIdOrJobId },
-          { jobCode: sessionIdOrJobId },
-        ],
-      },
-    });
+    const useFirestoreJobs = shouldReadFromFirestore('jobs');
+
+    let job: any = useFirestoreJobs
+      ? await findFirestoreJobByIdOrCode(sessionIdOrJobId)
+      : await prisma.job.findFirst({
+          where: {
+            OR: [
+              { id: sessionIdOrJobId },
+              { jobCode: sessionIdOrJobId },
+            ],
+          },
+        });
 
     if (!job) {
-      const allJobs = await prisma.job.findMany({ take: 200 });
+      const allJobs: any[] = useFirestoreJobs
+        ? (await listFirestoreWalkInSessionJobs()).slice(0, 200)
+        : await prisma.job.findMany({ take: 200 });
       job = allJobs.find((j) => {
         const hp = (j.hiringProcess as any) || {};
         return hp.walkInSession?.id === sessionIdOrJobId;
@@ -1074,12 +1211,21 @@ export const deleteWalkInSession = async (req: Request, res: Response, next: Nex
     const updatedHp = { ...existingHp };
     delete updatedHp.walkInSession;
 
-    await prisma.job.update({
-      where: { id: job.id },
-      data: {
-        hiringProcess: updatedHp,
-      },
-    });
+    if (useFirestoreJobs) {
+      await updateFirestoreModelDoc(
+        'job',
+        String(job.id),
+        { hiringProcess: updatedHp },
+        { skipUniqueFields: ['jobCode', 'slug'] }
+      );
+    } else {
+      await prisma.job.update({
+        where: { id: job.id },
+        data: {
+          hiringProcess: updatedHp,
+        },
+      });
+    }
 
     try {
       await logAudit({
@@ -1114,19 +1260,28 @@ export const rejectWalkInCandidate = async (req: Request, res: Response, next: N
     const currentUserName = (req as any).user?.name || (req as any).user?.fullName || 'Authorized User';
     const currentUserRole = (req as any).user?.role || 'ADMIN';
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [
-          { id: candidateId },
-          { candidateCode: candidateId },
-        ],
-      },
-      include: {
-        applications: {
-          include: { job: true },
+    const useFirestore = shouldReadFromFirestore('candidates');
+    let candidate: any = null;
+    if (useFirestore) {
+      const baseCand = await findFirestoreCandidateBasicByIdentifier(candidateId);
+      if (baseCand) {
+        candidate = await hydrateFirestoreCandidate(baseCand, { includeApplications: true });
+      }
+    } else {
+      candidate = await prisma.candidate.findFirst({
+        where: {
+          OR: [
+            { id: candidateId },
+            { candidateCode: candidateId },
+          ],
         },
-      },
-    });
+        include: {
+          applications: {
+            include: { job: true },
+          },
+        },
+      });
+    }
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
@@ -1151,37 +1306,61 @@ export const rejectWalkInCandidate = async (req: Request, res: Response, next: N
     }
 
     // 1. Update session-level walk-in status to REJECTED (Preserves master recruitment status)
-    const updated = await prisma.candidate.update({
-      where: { id: candidate.id },
-      data: {
-        walkInStatus: 'REJECTED',
-        walkInResponse: 'REJECTED',
-        feedback: reason ? `[Walk-in Rejection]: ${reason}` : candidate.feedback,
-      },
-    });
+    const updated: any = useFirestore
+      ? await updateFirestoreModelDoc(
+          'candidate',
+          String(candidate.id),
+          {
+            walkInStatus: 'REJECTED',
+            walkInResponse: 'REJECTED',
+            feedback: reason ? `[Walk-in Rejection]: ${reason}` : candidate.feedback,
+          },
+          { skipUniqueFields: ['email', 'phone', 'candidateCode'] }
+        )
+      : await prisma.candidate.update({
+          where: { id: candidate.id },
+          data: {
+            walkInStatus: 'REJECTED',
+            walkInResponse: 'REJECTED',
+            feedback: reason ? `[Walk-in Rejection]: ${reason}` : candidate.feedback,
+          },
+        });
 
     // 2. Remove candidate from active participant list of the walk-in session on the job
     const targetJobId = jobId || candidate.applications?.[0]?.jobId || candidate.applications?.[0]?.job?.id;
     if (targetJobId) {
-      const job = await prisma.job.findUnique({ where: { id: targetJobId } });
+      const job: any = useFirestore
+        ? await findFirestoreJobByIdOrCode(targetJobId)
+        : await prisma.job.findUnique({ where: { id: targetJobId } });
       if (job && job.hiringProcess) {
         const hp = job.hiringProcess as any;
         if (hp.walkInSession && Array.isArray(hp.walkInSession.alignedCandidateIds)) {
           hp.walkInSession.alignedCandidateIds = hp.walkInSession.alignedCandidateIds.filter(
             (id: string) => id !== candidate.id && id !== candidate.candidateCode
           );
-          await prisma.job.update({
-            where: { id: job.id },
-            data: { hiringProcess: hp },
-          });
+          if (useFirestore) {
+            await updateFirestoreModelDoc(
+              'job',
+              String(job.id),
+              { hiringProcess: hp },
+              { skipUniqueFields: ['jobCode', 'slug'] }
+            );
+          } else {
+            await prisma.job.update({
+              where: { id: job.id },
+              data: { hiringProcess: hp },
+            });
+          }
         }
       }
     }
 
     // 3. Record Activity and Timeline for complete auditability
-    await prisma.candidateActivity.create({
-      data: {
+    if (useFirestore) {
+      await addFirestoreCandidateActivity({
         candidateId: candidate.id,
+        userId: currentUserId || null,
+        recruiterId: null,
         action: 'WALK_IN_REJECTED',
         notes: `Candidate rejected from walk-in session. Reason: ${reason || 'Administrative rejection'}. By: ${currentUserName}`,
         metadata: {
@@ -1192,8 +1371,24 @@ export const rejectWalkInCandidate = async (req: Request, res: Response, next: N
           rejectedByName: currentUserName,
           rejectedAt: new Date().toISOString(),
         },
-      },
-    });
+      });
+    } else {
+      await prisma.candidateActivity.create({
+        data: {
+          candidateId: candidate.id,
+          action: 'WALK_IN_REJECTED',
+          notes: `Candidate rejected from walk-in session. Reason: ${reason || 'Administrative rejection'}. By: ${currentUserName}`,
+          metadata: {
+            reason,
+            sessionId,
+            jobId: targetJobId,
+            rejectedBy: currentUserId,
+            rejectedByName: currentUserName,
+            rejectedAt: new Date().toISOString(),
+          },
+        },
+      });
+    }
 
     await logCandidateTimeline({
       candidateId: candidate.id,

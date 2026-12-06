@@ -1,3 +1,20 @@
+import { findFirestorePublicJob } from '../repositories/firestorePublicJobDetailRepository';
+import { listFirestorePublicJobs } from '../repositories/firestorePublicJobRepository';
+import { listFirestoreSitemapJobs } from '../repositories/firestoreJobSitemapRepository';
+import {
+  createFirestoreModelDoc,
+  fetchDocsByIds,
+  updateFirestoreModelDoc,
+} from '../repositories/firestoreCoreRepository';
+import {
+  deleteFirestoreJobWithCascade,
+  findFirestoreJobByLookup,
+  incrementFirestoreJobView,
+  listFirestoreJobs,
+  resolveOrCreateFirestoreClientId,
+} from '../repositories/firestoreJobClientRepository';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 import { notifyJobUrlUpdated, notifyJobUrlDeleted } from '../services/googleIndexing.service';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -193,6 +210,21 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const isSitemap = fields === 'sitemap' || req.path === '/sitemap' || req.originalUrl?.includes('/jobs/sitemap');
 
     if (isSitemap) {
+      if (
+        shouldReadFromFirestore('jobs') ||
+        (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_SITEMAP_ENABLED === 'true')
+      ) {
+        const sitemapCacheKey = 'jobs:sitemap';
+        const cachedSitemap = cache.get(sitemapCacheKey);
+        if (cachedSitemap) {
+          sendSuccess(res, cachedSitemap);
+          return;
+        }
+        const sitemapResult = await listFirestoreSitemapJobs();
+        cache.set(sitemapCacheKey, sitemapResult, 300);
+        sendSuccess(res, sitemapResult);
+        return;
+      }
       const sitemapCacheKey = 'jobs:sitemap';
       const cachedSitemap = cache.get(sitemapCacheKey);
       if (cachedSitemap) {
@@ -243,6 +275,39 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const isTeamLeader = userRole === 'TEAM_LEADER';
     const isStaff = isAdmin || isRecruiter || isTeamLeader;
 
+    if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_LIST_ENABLED === 'true') {
+      sendSuccess(res, await listFirestorePublicJobs({search,department,category,location,workMode,employmentType}, pageNum || 1, limitNum || 10));
+      return;
+    }
+
+    const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
+    const cacheKey = `jobs:${scope}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
+    const cachedData = cache.get(cacheKey);
+    if (cachedData) {
+      sendSuccess(res, cachedData);
+      return;
+    }
+
+    if (shouldReadFromFirestore('jobs')) {
+      const result = await listFirestoreJobs({
+        search: typeof search === 'string' ? search : undefined,
+        department: typeof department === 'string' ? department : undefined,
+        category: typeof category === 'string' ? category : undefined,
+        location: typeof location === 'string' ? location : undefined,
+        workMode: typeof workMode === 'string' ? workMode : undefined,
+        employmentType: typeof employmentType === 'string' ? employmentType : undefined,
+        status: typeof status === 'string' ? status : 'PUBLISHED',
+        assignedOnly: req.query.assignedOnly === 'true',
+        page: pageNum || 1,
+        limit: limitNum || 10,
+        userRole,
+        currentUserId,
+      });
+      cache.set(cacheKey, result, 60);
+      sendSuccess(res, result);
+      return;
+    }
+
     const where: any = {};
     if (isStaff) {
       if (status && status !== 'ALL') {
@@ -250,14 +315,6 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
       }
     } else {
       where.status = 'PUBLISHED';
-    }
-
-    const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
-    const cacheKey = `jobs:${scope}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${where.status || 'ALL'}:${pageNum}:${limitNum}`;
-    const cachedData = cache.get(cacheKey);
-    if (cachedData) {
-      sendSuccess(res, cachedData);
-      return;
     }
 
     if (req.query.assignedOnly === 'true' && isRecruiter && currentUserId) {
@@ -363,13 +420,34 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN' || userRole === 'SUB_ADMIN';
     const isRecruiter = userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER';
     const isStaff = isAdmin || isRecruiter || userRole === 'TEAM_LEADER';
+    if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_DETAIL_ENABLED === 'true') {
+      const job = await findFirestorePublicJob(slug, buildJobLookupAliases(slug));
+      if (!job) { sendError(res, 'Job not found', 404); return; }
+      sendSuccess(res, { job });
+      return;
+    }
     const scope = isAdmin ? req.user!.role : isStaff ? `staff:${req.user!.userId}` : 'public';
     const cacheKey = `job:slug:${slug}:${scope}`;
     const cachedJob = cache.get(cacheKey) as unknown as ({ id: string } & Record<string, unknown>) | null;
     if (cachedJob) {
-      // Async increment view counter without blocking
-      prisma.job.update({ where: { id: cachedJob.id }, data: { views: { increment: 1 } } }).catch(() => {});
+      if (shouldReadFromFirestore('jobs')) {
+        void incrementFirestoreJobView(cachedJob.id);
+      } else {
+        prisma.job.update({ where: { id: cachedJob.id }, data: { views: { increment: 1 } } }).catch(() => {});
+      }
       sendSuccess(res, { job: cachedJob });
+      return;
+    }
+
+    if (shouldReadFromFirestore('jobs')) {
+      const formattedJob = await findFirestoreJobByLookup(slug, buildJobLookupAliases(slug), isStaff);
+      if (!formattedJob) {
+        sendError(res, 'Job not found', 404);
+        return;
+      }
+      cache.set(cacheKey, formattedJob, 120);
+      void incrementFirestoreJobView(String(formattedJob.id));
+      sendSuccess(res, { job: formattedJob });
       return;
     }
 
@@ -463,32 +541,59 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
 
     const baseSlug = slugify(data.title);
 
-    // jobCode is UNIQUE in Prisma. Retry only on a jobCode race.
+    // jobCode is UNIQUE in Prisma / Firestore. Retry only on a jobCode race.
     let newJob: any;
 
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (shouldReadFromFirestore('jobs')) {
+      const clientMap = await fetchDocsByIds(FIRESTORE_COLLECTIONS.clients, [data.clientId]);
+      if (!clientMap.has(data.clientId)) {
+        sendError(res, 'Selected client not found', 404);
+        return;
+      }
       const jobCode = await generateJobCode();
       const slug = `${baseSlug}-${jobCode.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+      const now = new Date();
+      const defaultClosing = data.closingDate ?? (data.status === 'PUBLISHED' ? new Date(now.getTime() + 30 * 86400_000) : null);
+      newJob = await createFirestoreModelDoc('job', {
+        ...data,
+        jobCode,
+        slug,
+        createdById: userId,
+        views: 0,
+        languages: body.languages || ['English', 'Hindi'],
+        eligibilityCriteria: body.eligibilityCriteria ?? null,
+        requirements: body.requirements ?? null,
+        applicationQuestions: body.applicationQuestions ?? null,
+        metaTitle: body.metaTitle ?? null,
+        metaDescription: body.metaDescription ?? null,
+        publishedAt: data.status === 'PUBLISHED' ? now : null,
+        closingDate: defaultClosing,
+      });
+    } else {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const jobCode = await generateJobCode();
+        const slug = `${baseSlug}-${jobCode.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
 
-      try {
-        const now = new Date();
-        const defaultClosing = data.closingDate ?? (data.status === 'PUBLISHED' ? new Date(now.getTime() + 30 * 86400_000) : null);
-        newJob = await prisma.job.create({
-          data: {
-            ...data,
-            jobCode,
-            slug,
-            createdById: userId,
-            publishedAt: data.status === 'PUBLISHED' ? now : null,
-            closingDate: defaultClosing,
-          },
-        });
-        break;
-      } catch (error: any) {
-        if (error?.code !== 'P2002' || !String(error?.meta?.target ?? '').includes('jobCode')) {
-          throw error;
+        try {
+          const now = new Date();
+          const defaultClosing = data.closingDate ?? (data.status === 'PUBLISHED' ? new Date(now.getTime() + 30 * 86400_000) : null);
+          newJob = await prisma.job.create({
+            data: {
+              ...data,
+              jobCode,
+              slug,
+              createdById: userId,
+              publishedAt: data.status === 'PUBLISHED' ? now : null,
+              closingDate: defaultClosing,
+            },
+          });
+          break;
+        } catch (error: any) {
+          if (error?.code !== 'P2002' || !String(error?.meta?.target ?? '').includes('jobCode')) {
+            throw error;
+          }
+          if (attempt === 4) throw error;
         }
-        if (attempt === 4) throw error;
       }
     }
 
@@ -514,15 +619,17 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
     const { id } = req.params;
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 
-    const existing = await prisma.job.findFirst({
-      where: {
-        OR: [
-          ...(isUuid ? [{ id }] : []),
-          { jobCode: id },
-          { slug: id },
-        ],
-      },
-    });
+    const existing = shouldReadFromFirestore('jobs')
+      ? await findFirestoreJobByLookup(id, [id], true)
+      : await prisma.job.findFirst({
+          where: {
+            OR: [
+              ...(isUuid ? [{ id }] : []),
+              { jobCode: id },
+              { slug: id },
+            ],
+          },
+        });
     if (!existing) {
       sendError(res, 'Job not found', 404);
       return;
@@ -604,65 +711,80 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       updateData.salaryMax = normalized.salaryMax;
     }
 
-    // Frontend sends clientId; Prisma relation updates use clientId or client.
+    // Frontend sends clientId; relation updates resolve clientId.
     if (body.clientId !== undefined && body.clientId !== null && body.clientId !== '') {
       const clientId = String(body.clientId).trim();
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId);
 
-      let client = null;
+      if (shouldReadFromFirestore('jobs')) {
+        const resolvedClientId = await resolveOrCreateFirestoreClientId(
+          clientId,
+          body.clientName,
+          body.department
+        );
+        if (!resolvedClientId) {
+          sendError(res, 'Selected client not found. Please choose an active client from the dropdown.', 400);
+          return;
+        }
+        delete updateData.client;
+        updateData.clientId = resolvedClientId;
+      } else {
+        const isClientUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId);
 
-      if (isUuid) {
-        client = await prisma.client.findUnique({
-          where: { id: clientId },
-          select: { id: true },
-        });
-      }
+        let client = null;
 
-      // Fallback: match by companyName if client was selected by name or legacy seed ID
-      if (!client) {
-        const candidateName = String(body.clientName || clientId.replace(/^cli-/, '')).trim();
-        if (candidateName) {
-          client = await prisma.client.findFirst({
-            where: {
-              OR: [
-                { companyName: { equals: candidateName, mode: 'insensitive' } },
-                { companyName: { contains: candidateName, mode: 'insensitive' } },
-              ],
-            },
+        if (isClientUuid) {
+          client = await prisma.client.findUnique({
+            where: { id: clientId },
             select: { id: true },
           });
         }
-      }
 
-      // Auto-provision if client record is missing in database
-      if (!client) {
-        const fallbackName = String(body.clientName || (clientId.startsWith('cli-') ? clientId.replace(/^cli-/, '') : clientId)).trim();
-        if (fallbackName && fallbackName.length >= 2) {
-          try {
-            client = await prisma.client.create({
-              data: {
-                companyName: fallbackName,
-                industry: String(body.department || 'General').trim(),
-                status: 'ACTIVE',
-                contactPerson: 'Corporate HR',
-                contactEmail: `contact@${fallbackName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'company'}.internal`,
-                contactPhone: '+91 99999 99999',
+        // Fallback: match by companyName if client was selected by name or legacy seed ID
+        if (!client) {
+          const candidateName = String(body.clientName || clientId.replace(/^cli-/, '')).trim();
+          if (candidateName) {
+            client = await prisma.client.findFirst({
+              where: {
+                OR: [
+                  { companyName: { equals: candidateName, mode: 'insensitive' } },
+                  { companyName: { contains: candidateName, mode: 'insensitive' } },
+                ],
               },
               select: { id: true },
             });
-          } catch (createErr) {
-            console.warn('[updateJob] Auto-provision client notice:', createErr);
           }
         }
-      }
 
-      if (!client) {
-        sendError(res, 'Selected client not found. Please choose an active client from the dropdown.', 400);
-        return;
-      }
+        // Auto-provision if client record is missing in database
+        if (!client) {
+          const fallbackName = String(body.clientName || (clientId.startsWith('cli-') ? clientId.replace(/^cli-/, '') : clientId)).trim();
+          if (fallbackName && fallbackName.length >= 2) {
+            try {
+              client = await prisma.client.create({
+                data: {
+                  companyName: fallbackName,
+                  industry: String(body.department || 'General').trim(),
+                  status: 'ACTIVE',
+                  contactPerson: 'Corporate HR',
+                  contactEmail: `contact@${fallbackName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'company'}.internal`,
+                  contactPhone: '+91 99999 99999',
+                },
+                select: { id: true },
+              });
+            } catch (createErr) {
+              console.warn('[updateJob] Auto-provision client notice:', createErr);
+            }
+          }
+        }
 
-      delete updateData.client;
-      updateData.clientId = client.id;
+        if (!client) {
+          sendError(res, 'Selected client not found. Please choose an active client from the dropdown.', 400);
+          return;
+        }
+
+        delete updateData.client;
+        updateData.clientId = client.id;
+      }
     }
 
     if (body.vacancies !== undefined) {
@@ -677,24 +799,36 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       updateData.publishedAt = new Date();
     }
 
-    let updatedJob;
-    try {
-      updatedJob = await prisma.job.update({
-        where: { id: existing.id },
-        data: updateData,
-        include: {
-          client: {
-            select: { id: true, companyName: true, industry: true, website: true },
+    let updatedJob: any;
+    if (shouldReadFromFirestore('jobs')) {
+      const savedJob = await updateFirestoreModelDoc<Record<string, any>>('job', String(existing.id), updateData);
+      const clientMap = savedJob.clientId
+        ? await fetchDocsByIds<Record<string, any>>(FIRESTORE_COLLECTIONS.clients, [String(savedJob.clientId)])
+        : new Map<string, Record<string, any>>();
+      const c = savedJob.clientId ? clientMap.get(String(savedJob.clientId)) : null;
+      updatedJob = {
+        ...savedJob,
+        client: c ? { id: c.id, companyName: c.companyName, industry: c.industry, website: c.website ?? null } : null,
+      };
+    } else {
+      try {
+        updatedJob = await prisma.job.update({
+          where: { id: existing.id },
+          data: updateData,
+          include: {
+            client: {
+              select: { id: true, companyName: true, industry: true, website: true },
+            },
           },
-        },
-      });
-    } catch (updateErr: any) {
-      console.error('[updateJob] Prisma update failure:', {
-        jobId: existing.id,
-        updateData,
-        error: updateErr?.message || updateErr,
-      });
-      throw updateErr;
+        });
+      } catch (updateErr: any) {
+        console.error('[updateJob] Prisma update failure:', {
+          jobId: existing.id,
+          updateData,
+          error: updateErr?.message || updateErr,
+        });
+        throw updateErr;
+      }
     }
 
     // Invalidate every cached jobs-list variant after any update.
@@ -722,22 +856,31 @@ export const deleteJob = async (req: Request, res: Response, next: NextFunction)
     const { id } = req.params;
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 
-    const existing = await prisma.job.findFirst({
-      where: {
-        OR: [
-          ...(isUuid ? [{ id }] : []),
-          { jobCode: id },
-          { slug: id },
-        ],
-      },
-    });
+    let existing: any;
+    if (shouldReadFromFirestore('jobs')) {
+      existing = await deleteFirestoreJobWithCascade(id);
+      if (!existing) {
+        sendError(res, 'Job not found', 404);
+        return;
+      }
+    } else {
+      existing = await prisma.job.findFirst({
+        where: {
+          OR: [
+            ...(isUuid ? [{ id }] : []),
+            { jobCode: id },
+            { slug: id },
+          ],
+        },
+      });
 
-    if (!existing) {
-      sendError(res, 'Job not found', 404);
-      return;
+      if (!existing) {
+        sendError(res, 'Job not found', 404);
+        return;
+      }
+
+      await prisma.job.delete({ where: { id: existing.id } });
     }
-
-    await prisma.job.delete({ where: { id: existing.id } });
 
     // Invalidate every cached jobs-list variant after deletion.
     cache.del('jobs:');

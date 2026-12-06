@@ -4,6 +4,14 @@ import { sendSuccess, sendError } from '../utils/response';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { logAudit } from '../services/audit.service';
 import { canAccessCandidate } from './candidate.controller';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  archiveFirestoreCandidateAtomic,
+  countFirestoreArchivedCandidates,
+  findFirestoreCandidateBasicByIdentifier,
+  hydrateFirestoreCandidate,
+  restoreFirestoreCandidateAtomic,
+} from '../repositories/firestoreCandidateRepository';
 
 export const archiveCandidate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -20,11 +28,14 @@ export const archiveCandidate = async (req: Request, res: Response, next: NextFu
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [{ id: identifier }, { candidateCode: identifier }],
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [{ id: identifier }, { candidateCode: identifier }],
+          },
+        });
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
@@ -41,58 +52,69 @@ export const archiveCandidate = async (req: Request, res: Response, next: NextFu
     const userEmail = req.user?.email || 'User';
     const cleanReason = reason ? String(reason).trim() : null;
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const updatedCandidate = await tx.candidate.update({
-        where: { id: candidate.id },
-        data: {
-          isArchived: true,
-          archivedAt,
-          archivedById: userId,
-          archiveReason: cleanReason,
-          previousStatus: candidate.status,
-        },
-        include: {
-          archivedBy: { select: { id: true, fullName: true, email: true, role: true } },
-          ownerRecruiter: { select: { id: true, fullName: true, email: true } },
-          sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
-          applications: {
-            include: {
-              job: { select: { id: true, title: true, jobCode: true, department: true } },
+    const updated: any = useFirestore
+      ? await hydrateFirestoreCandidate(
+          await archiveFirestoreCandidateAtomic({
+            candidate,
+            userId,
+            userEmail,
+            userRole: req.user?.role,
+            cleanReason,
+          }),
+          { includeApplications: true }
+        )
+      : await prisma.$transaction(async (tx) => {
+          const updatedCandidate = await tx.candidate.update({
+            where: { id: candidate.id },
+            data: {
+              isArchived: true,
+              archivedAt,
+              archivedById: userId,
+              archiveReason: cleanReason,
+              previousStatus: candidate.status,
             },
-          },
-        },
-      });
+            include: {
+              archivedBy: { select: { id: true, fullName: true, email: true, role: true } },
+              ownerRecruiter: { select: { id: true, fullName: true, email: true } },
+              sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
+              applications: {
+                include: {
+                  job: { select: { id: true, title: true, jobCode: true, department: true } },
+                },
+              },
+            },
+          });
 
-      await tx.candidateActivity.create({
-        data: {
-          candidateId: candidate.id,
-          userId,
-          recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
-          action: 'CANDIDATE_ARCHIVED',
-          notes: cleanReason || 'Candidate archived manually',
-          metadata: {
+          await tx.candidateActivity.create({
+            data: {
+              candidateId: candidate.id,
+              userId,
+              recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
+              action: 'CANDIDATE_ARCHIVED',
+              notes: cleanReason || 'Candidate archived manually',
+              metadata: {
+                previousStatus: candidate.status,
+                reason: cleanReason,
+                archivedAt: archivedAt.toISOString(),
+                archivedByEmail: userEmail,
+              },
+            },
+          });
+
+          await logCandidateTimeline({
+            candidateId: candidate.id,
+            userId,
+            userName: userEmail,
+            userRole: req.user?.role,
+            action: 'Candidate Archived',
             previousStatus: candidate.status,
-            reason: cleanReason,
-            archivedAt: archivedAt.toISOString(),
-            archivedByEmail: userEmail,
-          },
-        },
-      });
+            newStatus: candidate.status,
+            remarks: `Candidate archived manually: ${cleanReason || 'Administrative archive'}`,
+            client: tx,
+          });
 
-      await logCandidateTimeline({
-        candidateId: candidate.id,
-        userId,
-        userName: userEmail,
-        userRole: req.user?.role,
-        action: 'Candidate Archived',
-        previousStatus: candidate.status,
-        newStatus: candidate.status,
-        remarks: `Candidate archived manually: ${cleanReason || 'Administrative archive'}`,
-        client: tx,
-      });
-
-      return updatedCandidate;
-    });
+          return updatedCandidate;
+        });
 
     await logAudit({
       req,
@@ -151,11 +173,14 @@ export const bulkArchiveCandidates = async (req: Request, res: Response, next: N
           continue;
         }
 
-        const candidate = await prisma.candidate.findFirst({
-          where: {
-            OR: [{ id }, { candidateCode: id }],
-          },
-        });
+        const useFirestore = shouldReadFromFirestore('candidates');
+        const candidate: any = useFirestore
+          ? await findFirestoreCandidateBasicByIdentifier(id)
+          : await prisma.candidate.findFirst({
+              where: {
+                OR: [{ id }, { candidateCode: id }],
+              },
+            });
 
         if (!candidate) {
           failedRecords.push({ id, reason: 'Candidate not found' });
@@ -167,48 +192,59 @@ export const bulkArchiveCandidates = async (req: Request, res: Response, next: N
           continue;
         }
 
-        const archivedAt = new Date();
-        await prisma.$transaction(async (tx) => {
-          await tx.candidate.update({
-            where: { id: candidate.id },
-            data: {
-              isArchived: true,
-              archivedAt,
-              archivedById: userId,
-              archiveReason: cleanReason,
-              previousStatus: candidate.status,
-            },
+        if (useFirestore) {
+          await archiveFirestoreCandidateAtomic({
+            candidate,
+            userId,
+            userEmail,
+            userRole: req.user?.role,
+            cleanReason,
+            isBulk: true,
           });
+        } else {
+          const archivedAt = new Date();
+          await prisma.$transaction(async (tx) => {
+            await tx.candidate.update({
+              where: { id: candidate.id },
+              data: {
+                isArchived: true,
+                archivedAt,
+                archivedById: userId,
+                archiveReason: cleanReason,
+                previousStatus: candidate.status,
+              },
+            });
 
-          await tx.candidateActivity.create({
-            data: {
+            await tx.candidateActivity.create({
+              data: {
+                candidateId: candidate.id,
+                userId,
+                recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
+                action: 'CANDIDATE_ARCHIVED',
+                notes: cleanReason || 'Candidate archived via bulk action',
+                metadata: {
+                  previousStatus: candidate.status,
+                  reason: cleanReason,
+                  archivedAt: archivedAt.toISOString(),
+                  archivedByEmail: userEmail,
+                  isBulk: true,
+                },
+              },
+            });
+
+            await logCandidateTimeline({
               candidateId: candidate.id,
               userId,
-              recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
-              action: 'CANDIDATE_ARCHIVED',
-              notes: cleanReason || 'Candidate archived via bulk action',
-              metadata: {
-                previousStatus: candidate.status,
-                reason: cleanReason,
-                archivedAt: archivedAt.toISOString(),
-                archivedByEmail: userEmail,
-                isBulk: true,
-              },
-            },
+              userName: userEmail,
+              userRole: req.user?.role,
+              action: 'Candidate Archived',
+              previousStatus: candidate.status,
+              newStatus: candidate.status,
+              remarks: `Candidate archived in bulk: ${cleanReason || 'Administrative archive'}`,
+              client: tx,
+            });
           });
-
-          await logCandidateTimeline({
-            candidateId: candidate.id,
-            userId,
-            userName: userEmail,
-            userRole: req.user?.role,
-            action: 'Candidate Archived',
-            previousStatus: candidate.status,
-            newStatus: candidate.status,
-            remarks: `Candidate archived in bulk: ${cleanReason || 'Administrative archive'}`,
-            client: tx,
-          });
-        });
+        }
 
         successfulIds.push(candidate.id);
       } catch (err: any) {
@@ -263,11 +299,14 @@ export const restoreCandidate = async (req: Request, res: Response, next: NextFu
       return;
     }
 
-    const candidate = await prisma.candidate.findFirst({
-      where: {
-        OR: [{ id: identifier }, { candidateCode: identifier }],
-      },
-    });
+    const useFirestore = shouldReadFromFirestore('candidates');
+    const candidate: any = useFirestore
+      ? await findFirestoreCandidateBasicByIdentifier(identifier)
+      : await prisma.candidate.findFirst({
+          where: {
+            OR: [{ id: identifier }, { candidateCode: identifier }],
+          },
+        });
 
     if (!candidate) {
       sendError(res, 'Candidate not found', 404);
@@ -285,58 +324,69 @@ export const restoreCandidate = async (req: Request, res: Response, next: NextFu
       ? candidate.previousStatus
       : (candidate.status && candidate.status !== 'Archived' ? candidate.status : 'New');
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const restoredCandidate = await tx.candidate.update({
-        where: { id: candidate.id },
-        data: {
-          isArchived: false,
-          archivedAt: null,
-          archivedById: null,
-          archiveReason: null,
-          status: restoredStatus,
-          previousStatus: null,
-        },
-        include: {
-          ownerRecruiter: { select: { id: true, fullName: true, email: true } },
-          sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
-          applications: {
-            include: {
-              job: { select: { id: true, title: true, jobCode: true, department: true } },
+    const updated: any = useFirestore
+      ? await hydrateFirestoreCandidate(
+          await restoreFirestoreCandidateAtomic({
+            candidate,
+            restoredStatus,
+            userId,
+            userEmail,
+            userRole: req.user?.role,
+          }),
+          { includeApplications: true }
+        )
+      : await prisma.$transaction(async (tx) => {
+          const restoredCandidate = await tx.candidate.update({
+            where: { id: candidate.id },
+            data: {
+              isArchived: false,
+              archivedAt: null,
+              archivedById: null,
+              archiveReason: null,
+              status: restoredStatus,
+              previousStatus: null,
             },
-          },
-        },
-      });
+            include: {
+              ownerRecruiter: { select: { id: true, fullName: true, email: true } },
+              sourcingRecruiter: { select: { id: true, fullName: true, email: true } },
+              applications: {
+                include: {
+                  job: { select: { id: true, title: true, jobCode: true, department: true } },
+                },
+              },
+            },
+          });
 
-      await tx.candidateActivity.create({
-        data: {
-          candidateId: candidate.id,
-          userId,
-          recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
-          action: 'CANDIDATE_RESTORED',
-          notes: `Candidate restored to active pipeline at status: ${restoredStatus}`,
-          metadata: {
-            restoredFromStatus: candidate.status,
-            restoredToStatus: restoredStatus,
-            restoredAt: new Date().toISOString(),
-            restoredByEmail: userEmail,
-          },
-        },
-      });
+          await tx.candidateActivity.create({
+            data: {
+              candidateId: candidate.id,
+              userId,
+              recruiterId: candidate.ownerRecruiterId || (req.user?.role === 'RECRUITER' ? userId : null),
+              action: 'CANDIDATE_RESTORED',
+              notes: `Candidate restored to active pipeline at status: ${restoredStatus}`,
+              metadata: {
+                restoredFromStatus: candidate.status,
+                restoredToStatus: restoredStatus,
+                restoredAt: new Date().toISOString(),
+                restoredByEmail: userEmail,
+              },
+            },
+          });
 
-      await logCandidateTimeline({
-        candidateId: candidate.id,
-        userId,
-        userName: userEmail,
-        userRole: req.user?.role,
-        action: 'Candidate Restored',
-        previousStatus: 'Archived',
-        newStatus: restoredStatus,
-        remarks: `Candidate restored from archive to ${restoredStatus} by ${userEmail}`,
-        client: tx,
-      });
+          await logCandidateTimeline({
+            candidateId: candidate.id,
+            userId,
+            userName: userEmail,
+            userRole: req.user?.role,
+            action: 'Candidate Restored',
+            previousStatus: 'Archived',
+            newStatus: restoredStatus,
+            remarks: `Candidate restored from archive to ${restoredStatus} by ${userEmail}`,
+            client: tx,
+          });
 
-      return restoredCandidate;
-    });
+          return restoredCandidate;
+        });
 
     await logAudit({
       req,
@@ -366,6 +416,13 @@ export const getArchivedCandidatesCount = async (req: Request, res: Response, ne
   try {
     const userRole = req.user?.role;
     const currentUserId = req.user?.userId;
+
+    if (shouldReadFromFirestore('candidates')) {
+      const count = await countFirestoreArchivedCandidates(req.user);
+      sendSuccess(res, { count }, 'Archived candidates count retrieved successfully.');
+      return;
+    }
+
     const andFilters: any[] = [{ isArchived: true }];
 
     if (userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER') {

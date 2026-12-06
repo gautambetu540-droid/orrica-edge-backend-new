@@ -2,6 +2,9 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { prisma } from '../prisma/client';
+import { requireFirestoreDb } from '../config/firebase';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 
 export interface AuthUserPayload {
   userId: string;
@@ -159,10 +162,19 @@ export const requirePermission = (sectionKey: SubAdminSectionKey) => {
     // For SUB_ADMIN, check their database record permissions
     if (req.user.role === 'SUB_ADMIN') {
       try {
-        const user = await prisma.user.findUnique({
-          where: { id: req.user.userId },
-          select: { permissions: true, isActive: true },
-        });
+        let user: { permissions?: unknown; isActive?: boolean } | null = null;
+        if (shouldReadFromFirestore('auth')) {
+          const snap = await requireFirestoreDb()
+            .collection(FIRESTORE_COLLECTIONS.users)
+            .doc(req.user.userId)
+            .get();
+          user = snap.exists ? (snap.data() as any) : null;
+        } else {
+          user = await prisma.user.findUnique({
+            where: { id: req.user.userId },
+            select: { permissions: true, isActive: true },
+          });
+        }
 
         if (!user || !user.isActive) {
           res.status(403).json({
@@ -243,19 +255,29 @@ export const requireRecruiterPermission = (permission: RecruiterPermissionKey) =
     }
 
     try {
-      const permissions = await prisma.recruiterPermission.findUnique({
-        where: { recruiterId: req.user.userId },
-        select: {
-          dashboard: true,
-          candidates: true,
-          jobs: true,
-          applications: true,
-          interviews: true,
-          payouts: true,
-          reports: true,
-          settings: true,
-        },
-      });
+      let permissions: Record<string, any> | null = null;
+      if (shouldReadFromFirestore('auth')) {
+        const snap = await requireFirestoreDb()
+          .collection(FIRESTORE_COLLECTIONS.recruiterPermissions)
+          .where('recruiterId', '==', req.user.userId)
+          .limit(1)
+          .get();
+        permissions = snap.empty ? null : (snap.docs[0].data() as Record<string, any>);
+      } else {
+        permissions = await prisma.recruiterPermission.findUnique({
+          where: { recruiterId: req.user.userId },
+          select: {
+            dashboard: true,
+            candidates: true,
+            jobs: true,
+            applications: true,
+            interviews: true,
+            payouts: true,
+            reports: true,
+            settings: true,
+          },
+        });
+      }
 
       if (!permissions) {
         // Base ATS operational modules default to granted for any active recruiter

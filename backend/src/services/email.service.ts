@@ -2,6 +2,8 @@ import { Resend } from 'resend';
 import { prisma } from '../prisma/client';
 import { compileEmailTemplate } from './templateEngine.service';
 import { config } from '../config';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { createFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
 
 const resendApiKey = config.email.resendApiKey || process.env.RESEND_API_KEY || '';
 const resend = resendApiKey ? new Resend(resendApiKey) : null;
@@ -74,16 +76,27 @@ export const sendDynamicEmail = async (
 
     // Persist email audit record (sanitized)
     try {
-      await prisma.emailLog.create({
-        data: {
+      if (shouldReadFromFirestore('emailTemplates')) {
+        await createFirestoreModelDoc('emailLog', {
           recipient,
           subject: compiled.subject,
           template: templateKey,
           status: 'SENT',
-          messageId,
+          messageId: messageId || null,
           payload: sanitizePayload(variables),
-        },
-      });
+        });
+      } else {
+        await prisma.emailLog.create({
+          data: {
+            recipient,
+            subject: compiled.subject,
+            template: templateKey,
+            status: 'SENT',
+            messageId,
+            payload: sanitizePayload(variables),
+          },
+        });
+      }
     } catch (logErr: any) {
       console.warn('[EMAIL AUDIT LOG WARNING]:', logErr?.message);
     }
@@ -93,16 +106,27 @@ export const sendDynamicEmail = async (
     console.error(`[EMAIL DISPATCH FAILED] To: ${recipient} | Error:`, err.message);
 
     try {
-      await prisma.emailLog.create({
-        data: {
+      if (shouldReadFromFirestore('emailTemplates')) {
+        await createFirestoreModelDoc('emailLog', {
           recipient,
           subject: `Failed: ${templateKey}`,
           template: templateKey,
           status: 'FAILED',
           error: err.message,
           payload: sanitizePayload(variables),
-        },
-      });
+        });
+      } else {
+        await prisma.emailLog.create({
+          data: {
+            recipient,
+            subject: `Failed: ${templateKey}`,
+            template: templateKey,
+            status: 'FAILED',
+            error: err.message,
+            payload: sanitizePayload(variables),
+          },
+        });
+      }
     } catch {
       // ignore secondary db error
     }

@@ -3,6 +3,13 @@ import { prisma } from '../prisma/client';
 import { sendSuccess } from '../utils/response';
 import { maskEmail, maskPhone } from '../utils/masking';
 import { buildSubAdminCandidateFilter, getSubAdminAssignedScope } from '../utils/subAdminScoping';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  getFirestoreAdminDashboardData,
+  getFirestoreGeneralDashboardStats,
+  getFirestoreRecruiterDashboardData,
+  getFirestoreTLDashboardData,
+} from '../repositories/firestoreDashboardAdminRepository';
 
 interface CacheEntry<T> {
   data: T;
@@ -30,6 +37,11 @@ export const getDashboardStats = async (req: Request, res: Response, next: NextF
     else if (range === '7d') dateFilter = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     else if (range === '30d') dateFilter = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     else if (range === '3m') dateFilter = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+
+    if (shouldReadFromFirestore('dashboard')) {
+      sendSuccess(res, await getFirestoreGeneralDashboardStats(String(range)));
+      return;
+    }
 
     const appliedFilter = dateFilter ? { appliedAt: { gte: dateFilter } } : {};
 
@@ -138,6 +150,11 @@ export const getAdminDashboard = async (req: Request, res: Response, next: NextF
 
     const isSubAdmin = req.user?.role === 'SUB_ADMIN';
     const subAdminUserId = req.user?.userId || '';
+
+    if (shouldReadFromFirestore('dashboard')) {
+      sendSuccess(res, await getFirestoreAdminDashboardData({ userId: subAdminUserId, role: req.user!.role }));
+      return;
+    }
 
     let candidateWhere: any = { isArchived: false };
     let candidateArchiveWhere: any = { isArchived: true };
@@ -355,6 +372,11 @@ export const getTLDashboard = async (req: Request, res: Response, next: NextFunc
     const user = req.user!;
     const tlId = user.role === 'TEAM_LEADER' ? user.userId : (req.query.teamLeaderId ? String(req.query.teamLeaderId) : user.userId);
 
+    if (shouldReadFromFirestore('dashboard')) {
+      sendSuccess(res, await getFirestoreTLDashboardData(tlId));
+      return;
+    }
+
     // 1. Identify recruiters in this TL's pod
     const select = {
       id: true,
@@ -561,6 +583,11 @@ export const getRecruiterDashboard = async (req: Request, res: Response, next: N
   try {
     const user = req.user!;
     const recruiterId = user.userId;
+
+    if (shouldReadFromFirestore('dashboard')) {
+      sendSuccess(res, await getFirestoreRecruiterDashboardData(recruiterId));
+      return;
+    }
 
     const todayStart = new Date(new Date().setHours(0, 0, 0, 0));
     const todayEnd = new Date(new Date().setHours(23, 59, 59, 999));

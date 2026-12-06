@@ -2,6 +2,8 @@ import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { config } from '../config';
 import { wrapWithSkyBlueLayout } from './emailLayout.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findByUniqueField, updateFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
 
 export interface DefaultTemplateDefinition {
   templateKey: string;
@@ -462,9 +464,13 @@ export const compileEmailTemplate = async (
 
   if (!template) {
     try {
-      template = await prisma.emailTemplate.findUnique({
-        where: { templateKey },
-      });
+      if (shouldReadFromFirestore('emailTemplates')) {
+        template = await findByUniqueField('emailTemplate', 'templateKey', templateKey);
+      } else {
+        template = await prisma.emailTemplate.findUnique({
+          where: { templateKey },
+        });
+      }
 
       if (template) {
         cache.set(cacheKey, template, 300);
@@ -497,17 +503,28 @@ export const compileEmailTemplate = async (
         variables: canonicalTpl.variables,
       };
       cache.set(cacheKey, template, 300);
-      prisma.emailTemplate
-        .update({
-          where: { templateKey },
-          data: {
+      if (shouldReadFromFirestore('emailTemplates')) {
+        if (template.id) {
+          updateFirestoreModelDoc('emailTemplate', String(template.id), {
             subject: canonicalTpl.subject,
             htmlBody: canonicalTpl.htmlBody,
             plainText: canonicalTpl.plainText,
             variables: canonicalTpl.variables,
-          },
-        })
-        .catch((err) => console.warn('[TEMPLATE ENGINE] Auto-heal sync error:', err.message));
+          }).catch((err) => console.warn('[TEMPLATE ENGINE] Auto-heal sync error:', err.message));
+        }
+      } else {
+        prisma.emailTemplate
+          .update({
+            where: { templateKey },
+            data: {
+              subject: canonicalTpl.subject,
+              htmlBody: canonicalTpl.htmlBody,
+              plainText: canonicalTpl.plainText,
+              variables: canonicalTpl.variables,
+            },
+          })
+          .catch((err) => console.warn('[TEMPLATE ENGINE] Auto-heal sync error:', err.message));
+      }
     }
   }
 

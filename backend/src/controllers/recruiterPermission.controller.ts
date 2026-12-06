@@ -3,6 +3,14 @@ import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { logAudit } from '../services/audit.service';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import {
+  findFirestoreUserById,
+  findFirestoreRecruiterPermission,
+  upsertFirestoreRecruiterPermission,
+} from '../repositories/firestoreAuthRepository';
+
+const useFirestoreRecruiterPerms = () => shouldReadFromFirestore('recruiters');
 
 const permissionsSchema = z.object({
   dashboard: z.boolean(),
@@ -17,24 +25,15 @@ const permissionsSchema = z.object({
 
 const getRecruiterIdParam = (req: Request): string => req.params.id;
 
-const getPermissions = (permissions: {
-  dashboard: boolean;
-  candidates: boolean;
-  jobs: boolean;
-  applications: boolean;
-  interviews: boolean;
-  payouts: boolean;
-  reports: boolean;
-  settings: boolean;
-}) => ({
-  dashboard: permissions.dashboard,
-  candidates: permissions.candidates,
-  jobs: permissions.jobs,
-  applications: permissions.applications,
-  interviews: permissions.interviews,
-  payouts: permissions.payouts,
-  reports: permissions.reports,
-  settings: permissions.settings,
+const getPermissions = (permissions: Record<string, any>) => ({
+  dashboard: Boolean(permissions.dashboard),
+  candidates: Boolean(permissions.candidates),
+  jobs: Boolean(permissions.jobs),
+  applications: Boolean(permissions.applications),
+  interviews: Boolean(permissions.interviews),
+  payouts: Boolean(permissions.payouts),
+  reports: Boolean(permissions.reports),
+  settings: Boolean(permissions.settings),
 });
 
 export const getRecruiterPermissions = async (
@@ -45,27 +44,34 @@ export const getRecruiterPermissions = async (
   try {
     const recruiterId = getRecruiterIdParam(req);
 
-    const recruiter = await prisma.user.findFirst({
-      where: {
-        id: recruiterId,
-        role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
-      },
-      select: {
-        id: true,
-        recruiterId: true,
-        fullName: true,
-        email: true,
-      },
-    });
+    const recruiter = useFirestoreRecruiterPerms()
+      ? await (async () => {
+          const u = await findFirestoreUserById(recruiterId);
+          return u && (u.role === 'RECRUITER' || u.role === 'FREELANCE_RECRUITER') ? u : null;
+        })()
+      : await prisma.user.findFirst({
+          where: {
+            id: recruiterId,
+            role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
+          },
+          select: {
+            id: true,
+            recruiterId: true,
+            fullName: true,
+            email: true,
+          },
+        });
 
     if (!recruiter) {
       sendError(res, 'Recruiter not found', 404);
       return;
     }
 
-    const permissions = await prisma.recruiterPermission.findUnique({
-      where: { recruiterId: recruiter.id },
-    });
+    const permissions = useFirestoreRecruiterPerms()
+      ? await findFirestoreRecruiterPermission(recruiter.id)
+      : await prisma.recruiterPermission.findUnique({
+          where: { recruiterId: recruiter.id },
+        });
 
     if (!permissions) {
       sendError(res, 'Recruiter permissions not found', 404);
@@ -99,27 +105,34 @@ export const getMyRecruiterPermissions = async (
       return;
     }
 
-    const recruiter = await prisma.user.findFirst({
-      where: {
-        id: userId,
-        role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
-      },
-      select: {
-        id: true,
-        recruiterId: true,
-        fullName: true,
-        email: true,
-      },
-    });
+    const recruiter = useFirestoreRecruiterPerms()
+      ? await (async () => {
+          const u = await findFirestoreUserById(userId);
+          return u && (u.role === 'RECRUITER' || u.role === 'FREELANCE_RECRUITER') ? u : null;
+        })()
+      : await prisma.user.findFirst({
+          where: {
+            id: userId,
+            role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
+          },
+          select: {
+            id: true,
+            recruiterId: true,
+            fullName: true,
+            email: true,
+          },
+        });
 
     if (!recruiter) {
       sendError(res, 'Recruiter account not found', 404);
       return;
     }
 
-    const permissions = await prisma.recruiterPermission.findUnique({
-      where: { recruiterId: recruiter.id },
-    });
+    const permissions = useFirestoreRecruiterPerms()
+      ? await findFirestoreRecruiterPermission(recruiter.id)
+      : await prisma.recruiterPermission.findUnique({
+          where: { recruiterId: recruiter.id },
+        });
 
     if (!permissions) {
       sendError(res, 'Recruiter permissions not found', 404);
@@ -149,36 +162,45 @@ export const updateRecruiterPermissions = async (
     const recruiterId = getRecruiterIdParam(req);
     const data = permissionsSchema.parse(req.body);
 
-    const recruiter = await prisma.user.findFirst({
-      where: {
-        id: recruiterId,
-        role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
-      },
-      select: {
-        id: true,
-        recruiterId: true,
-        fullName: true,
-        email: true,
-      },
-    });
+    const recruiter = useFirestoreRecruiterPerms()
+      ? await (async () => {
+          const u = await findFirestoreUserById(recruiterId);
+          return u && (u.role === 'RECRUITER' || u.role === 'FREELANCE_RECRUITER') ? u : null;
+        })()
+      : await prisma.user.findFirst({
+          where: {
+            id: recruiterId,
+            role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] },
+          },
+          select: {
+            id: true,
+            recruiterId: true,
+            fullName: true,
+            email: true,
+          },
+        });
 
     if (!recruiter) {
       sendError(res, 'Recruiter not found', 404);
       return;
     }
 
-    const existingPermissions = await prisma.recruiterPermission.findUnique({
-      where: { recruiterId: recruiter.id },
-    });
+    const existingPermissions = useFirestoreRecruiterPerms()
+      ? await findFirestoreRecruiterPermission(recruiter.id)
+      : await prisma.recruiterPermission.findUnique({
+          where: { recruiterId: recruiter.id },
+        });
 
-    const permissions = await prisma.recruiterPermission.upsert({
-      where: { recruiterId: recruiter.id },
-      create: {
-        recruiterId: recruiter.id,
-        ...data,
-      },
-      update: data,
-    });
+    const permissions = useFirestoreRecruiterPerms()
+      ? await upsertFirestoreRecruiterPermission(recruiter.id, data)
+      : await prisma.recruiterPermission.upsert({
+          where: { recruiterId: recruiter.id },
+          create: {
+            recruiterId: recruiter.id,
+            ...data,
+          },
+          update: data,
+        });
 
     await logAudit({
       req,

@@ -3,6 +3,8 @@ import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { maskCandidatesListForRole } from '../utils/masking';
 import { buildSubAdminCandidateFilter, getSubAdminAssignedScope } from '../utils/subAdminScoping';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { executeFirestoreGlobalSearch } from '../repositories/firestoreOperationsRepository';
 
 /**
  * Global Search API: GET /api/search
@@ -30,6 +32,17 @@ export const globalSearch = async (
     const user = req.user;
     const userRole = user?.role;
     const currentUserId = user?.userId;
+
+    if (shouldReadFromFirestore('search')) {
+      const { candidates, jobs } = await executeFirestoreGlobalSearch(rawQuery, user);
+      sendSuccess(res, {
+        candidates: maskCandidatesListForRole(candidates, userRole),
+        jobs,
+        query: rawQuery,
+        totalResults: candidates.length + jobs.length,
+      });
+      return;
+    }
 
     // Build Candidate RBAC filter
     const candidateRbacFilters: any[] = [];

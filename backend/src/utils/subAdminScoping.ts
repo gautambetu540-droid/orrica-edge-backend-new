@@ -1,4 +1,7 @@
 import { prisma } from '../prisma/client';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { listCollectionCached } from '../repositories/firestoreCoreRepository';
+import { FIRESTORE_COLLECTIONS } from '../migration/firestoreSchema';
 
 export interface SubAdminScope {
   assignedRecruiters: Array<{
@@ -25,22 +28,47 @@ export async function getSubAdminAssignedScope(subAdminUserId: string): Promise<
     };
   }
 
-  const assigned = await prisma.user.findMany({
-    where: {
-      OR: [
-        { subAdminId: subAdminUserId },
-        { teamLeaderId: subAdminUserId },
-      ],
-      isActive: true,
-    },
-    select: {
-      id: true,
-      recruiterId: true,
-      email: true,
-      fullName: true,
-      role: true,
-    },
-  });
+  let assigned: Array<{
+    id: string;
+    recruiterId: string | null;
+    email: string;
+    fullName: string;
+    role: string;
+  }> = [];
+
+  if (shouldReadFromFirestore('subAdmin')) {
+    const users = await listCollectionCached<any>(FIRESTORE_COLLECTIONS.users, 30);
+    assigned = users
+      .filter(
+        (u) =>
+          u.isActive !== false &&
+          (u.subAdminId === subAdminUserId || u.teamLeaderId === subAdminUserId)
+      )
+      .map((u) => ({
+        id: String(u.id),
+        recruiterId: u.recruiterId ? String(u.recruiterId) : null,
+        email: String(u.email || ''),
+        fullName: String(u.fullName || ''),
+        role: String(u.role || 'RECRUITER'),
+      }));
+  } else {
+    assigned = await prisma.user.findMany({
+      where: {
+        OR: [
+          { subAdminId: subAdminUserId },
+          { teamLeaderId: subAdminUserId },
+        ],
+        isActive: true,
+      },
+      select: {
+        id: true,
+        recruiterId: true,
+        email: true,
+        fullName: true,
+        role: true,
+      },
+    });
+  }
 
   const ids = assigned.map((u) => u.id);
   const codes = assigned.map((u) => u.recruiterId).filter(Boolean) as string[];

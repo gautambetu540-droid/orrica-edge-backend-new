@@ -3,6 +3,10 @@ import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
 import { publishGoogleIndexingUrl } from '../services/googleIndexing.service';
 import { buildBackendJobPostingJsonLd } from '../utils/jobPostingSchema';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreJobByLookup, listFirestoreActiveSeoJobs } from '../repositories/firestoreJobClientRepository';
+
+const useFirestoreSeo = () => shouldReadFromFirestore('seo');
 
 // Generate Google-compliant Schema.org JobPosting JSON-LD
 export const getJobPostingJsonLd = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -10,23 +14,28 @@ export const getJobPostingJsonLd = async (req: Request, res: Response, next: Nex
     const { slug } = req.params;
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(slug);
 
-    const job = await prisma.job.findFirst({
-      where: {
-        AND: [
-          { status: 'PUBLISHED' },
-          {
-            OR: [
-              ...(isUuid ? [{ id: slug }] : []),
-              { slug },
-              { jobCode: slug },
+    const job = useFirestoreSeo()
+      ? await (async () => {
+          const found = await findFirestoreJobByLookup(slug, [slug], false);
+          return found && found.status === 'PUBLISHED' ? found : null;
+        })()
+      : await prisma.job.findFirst({
+          where: {
+            AND: [
+              { status: 'PUBLISHED' },
+              {
+                OR: [
+                  ...(isUuid ? [{ id: slug }] : []),
+                  { slug },
+                  { jobCode: slug },
+                ],
+              },
             ],
           },
-        ],
-      },
-      include: {
-        client: true,
-      },
-    });
+          include: {
+            client: true,
+          },
+        });
 
     if (!job) {
       sendError(res, 'Published job not found', 404);
@@ -48,16 +57,18 @@ export const getJobPostingJsonLd = async (req: Request, res: Response, next: Nex
 // Batch notify Google Indexing API for all active published jobs
 export const indexAllActiveJobs = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const jobs = await prisma.job.findMany({
-      where: {
-        status: 'PUBLISHED',
-        OR: [
-          { closingDate: null },
-          { closingDate: { gt: new Date() } },
-        ],
-      },
-      select: { slug: true, jobCode: true, id: true, title: true },
-    });
+    const jobs = useFirestoreSeo()
+      ? await listFirestoreActiveSeoJobs()
+      : await prisma.job.findMany({
+          where: {
+            status: 'PUBLISHED',
+            OR: [
+              { closingDate: null },
+              { closingDate: { gt: new Date() } },
+            ],
+          },
+          select: { slug: true, jobCode: true, id: true, title: true },
+        });
 
     const baseUrl = process.env.FRONTEND_URL || 'https://www.orricaedge.com';
     const results: Array<{ slug: string; url: string; status: string; error?: string }> = [];
@@ -85,20 +96,25 @@ export const indexJobBySlug = async (req: Request, res: Response, next: NextFunc
     const { slug } = req.params;
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(slug);
 
-    const job = await prisma.job.findFirst({
-      where: {
-        AND: [
-          { status: 'PUBLISHED' },
-          {
-            OR: [
-              ...(isUuid ? [{ id: slug }] : []),
-              { slug },
-              { jobCode: slug },
+    const job = useFirestoreSeo()
+      ? await (async () => {
+          const found = await findFirestoreJobByLookup(slug, [slug], false);
+          return found && found.status === 'PUBLISHED' ? found : null;
+        })()
+      : await prisma.job.findFirst({
+          where: {
+            AND: [
+              { status: 'PUBLISHED' },
+              {
+                OR: [
+                  ...(isUuid ? [{ id: slug }] : []),
+                  { slug },
+                  { jobCode: slug },
+                ],
+              },
             ],
           },
-        ],
-      },
-    });
+        });
 
     if (!job) {
       sendError(res, 'Active published job not found', 404);
