@@ -6,7 +6,7 @@ async function main() {
   assert.match(process.env.FIREBASE_PROJECT_ID || '', /^demo-/);
   assert.equal(process.env.DATA_STORE_MODE, 'firestore');
   assert.ok(!process.env.FIREBASE_SERVICE_ACCOUNT);
-  const { default: app } = await import('../server.js');
+  const { default: app } = require('../server') as typeof import('../server');
   const server = app.listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
