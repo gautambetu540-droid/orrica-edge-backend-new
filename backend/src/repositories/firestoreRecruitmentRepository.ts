@@ -7,6 +7,7 @@ import {
   generateApplicationCode,
 } from '../utils/codeGenerators';
 import {
+  FirestoreHttpError,
   assertValidDocId,
   createFirestoreModelDoc,
   fetchDocsByIds,
@@ -397,6 +398,10 @@ export async function submitFirestoreJobApplication(params: {
   const nowIso = new Date().toISOString();
 
   const result = await runFirestoreTransaction(async (tx) => {
+    const currentJob = await tx.get(db.collection(FIRESTORE_COLLECTIONS.jobs).doc(String(params.job.id)));
+    if (!currentJob.exists || currentJob.data()?.status !== 'PUBLISHED') {
+      throw new FirestoreHttpError(404, 'Target job opening is unavailable or closed.');
+    }
     const emailOwnerLockRef = preExisting
       ? null
       : db
@@ -475,6 +480,10 @@ export async function submitFirestoreJobApplication(params: {
         throw new Error('DUPLICATE_APPLICATION');
       }
     }
+
+    const legacyDuplicate = await tx.get(db.collection(FIRESTORE_COLLECTIONS.applications)
+      .where('jobId', '==', params.job.id).where('candidateId', '==', candidateId).limit(1));
+    if (!legacyDuplicate.empty) throw new Error('DUPLICATE_APPLICATION');
 
     let savedCandidate: Record<string, any>;
     if (existingCandidate) {
