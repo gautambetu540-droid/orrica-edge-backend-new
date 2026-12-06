@@ -75,7 +75,10 @@ async function main() {
     const recovered = await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 200);
     await check('/api/auth/me', recovered.data.token, 200);
     await post('/api/auth/mfa/verify', pending.data.token, { backupCode: verified.data.backupCodes[0] }, 401);
-    console.log('Firestore MFA enrollment, recovery and sequential recovery-code reuse checks passed');
+    await check('/api/dashboard/recruiter', recovered.data.token, 200);
+    await check('/api/dashboard/admin', recovered.data.token, 403);
+    await check('/api/dashboard/tl', recovered.data.token, 403);
+    console.log('Firestore MFA enrollment, recovery and authenticated recruiter dashboard checks passed');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err?: Error) => err ? reject(err) : resolve()));
   }
