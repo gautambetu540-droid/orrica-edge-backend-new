@@ -390,6 +390,16 @@ export async function submitFirestoreJobApplication(params: {
     db
   );
 
+  // Legacy rows may predate unique locks. Check them before the transaction;
+  // all new applications still acquire the composite lock atomically.
+  if (preExisting) {
+    const legacyDuplicate = await db.collection(FIRESTORE_COLLECTIONS.applications)
+      .where('candidateId', '==', String(preExisting.id)).get();
+    if (legacyDuplicate.docs.some(doc => doc.data().jobId === params.job.id)) {
+      throw new Error('DUPLICATE_APPLICATION');
+    }
+  }
+
   const generatedCandidateCode = preExisting?.candidateCode
     ? String(preExisting.candidateCode)
     : await generateCandidateCode();
@@ -480,10 +490,6 @@ export async function submitFirestoreJobApplication(params: {
         throw new Error('DUPLICATE_APPLICATION');
       }
     }
-
-    const legacyDuplicate = await tx.get(db.collection(FIRESTORE_COLLECTIONS.applications)
-      .where('jobId', '==', params.job.id).where('candidateId', '==', candidateId).limit(1));
-    if (!legacyDuplicate.empty) throw new Error('DUPLICATE_APPLICATION');
 
     let savedCandidate: Record<string, any>;
     if (existingCandidate) {
