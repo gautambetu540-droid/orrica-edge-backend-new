@@ -30,6 +30,7 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx tsc --noEmit
+      - run: npm run build:firestore
       - run: npx tsx src/scripts/test-firestore-read-repository.ts
       - run: |
           echo '{"emulators":{"firestore":{"host":"127.0.0.1","port":8080},"ui":{"enabled":false}}}' > /tmp/orrica-firebase-ci.json
