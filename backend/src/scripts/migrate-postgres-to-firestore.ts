@@ -72,6 +72,7 @@ export interface MigrationCheckpoint {
   candidateMaxSeq: number;
   status: 'IN_PROGRESS' | 'COMPLETED';
   updatedAt: string;
+  reconciliationPlanChecksumSha256?: string;
 }
 
 export interface BackfillExecutionResult {
@@ -422,6 +423,16 @@ const normalizeFirestoreValue = (value: unknown): unknown => {
   return value;
 };
 
+export const fingerprintFirestoreRecord = (
+  record: Record<string, any> | undefined
+): string | null => {
+  if (record === undefined) return null;
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(normalizeFirestoreValue(record)))
+    .digest('hex');
+};
+
 /**
  * Verifies deep structural and value equality between an existing Firestore document
  * and the expected serialized record. Document existence alone is never sufficient.
@@ -457,7 +468,7 @@ export const saveCheckpointAtomic = (checkpointPath: string, checkpoint: Migrati
     fs.mkdirSync(dir, { recursive: true });
   }
   const tmpPath = `${checkpointPath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(checkpoint, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, JSON.stringify(checkpoint, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, checkpointPath);
 };
 
@@ -471,6 +482,7 @@ export const loadAndValidateCheckpoint = (
     chunkSize: number;
     totalBatches: number;
     totalDocs: number;
+    reconciliationPlanChecksumSha256?: string;
   }
 ): MigrationCheckpoint => {
   if (!fs.existsSync(checkpointPath)) {
@@ -506,6 +518,12 @@ export const loadAndValidateCheckpoint = (
     throw new Error(
       `Checkpoint batch geometry mismatch: found chunk=${parsed.chunkSize}, batches=${parsed.totalBatches}, docs=${parsed.totalDocs}; expected chunk=${expected.chunkSize}, batches=${expected.totalBatches}, docs=${expected.totalDocs}.`
     );
+  }
+  if (
+    expected.reconciliationPlanChecksumSha256 &&
+    parsed.reconciliationPlanChecksumSha256 !== expected.reconciliationPlanChecksumSha256
+  ) {
+    throw new Error('Checkpoint reconciliation-plan checksum mismatch.');
   }
 
   return parsed;

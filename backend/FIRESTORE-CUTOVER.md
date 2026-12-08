@@ -1,46 +1,113 @@
 # Production Firestore cutover
 
-Target: Firebase project `rojgarai-4df11`, default database. Keep PostgreSQL as primary until all gates pass.
+Target: Firebase project `rojgarai-4df11`, default database. Keep PostgreSQL intact as the rollback source. Never enable Blaze or billing for this procedure.
 
-## Preflight (read-only)
+## Offline validation
 
-From the backend directory on a trusted machine, configure the existing DATABASE_URL, FIREBASE_PROJECT_ID and FIREBASE_SERVICE_ACCOUNT locally. Never commit credentials or backup files. Preserve JWT and MFA secrets. Use the latest passing migration branch.
+From `backend/`, run the local checks. These commands do not connect to Firestore:
 
 ```sh
-npm ci
 npm run build:firestore
-npm run test:firebase
+npm run test:firestore-reconciliation
+npm run test:production-write-pause
 ```
 
-Verify the target project, existing data, quotas, indexes, security rules and deployment configuration. Do not proceed if the destination contains unexplained or newer documents. Verify a separate restorable PostgreSQL backup. Do not expose backup contents.
+Keep all credentials and backup files out of Git. Do not remove `DATABASE_URL`, JWT secrets, MFA secrets, or PostgreSQL.
 
-## Migration window
+## Spark quota and write pause
 
-Pause all source and destination application writes and background jobs before the final snapshot; maintain that pause until cutover verification. Run:
+Configure `FIREBASE_PROJECT_ID=rojgarai-4df11` and `FIREBASE_SERVICE_ACCOUNT` in the trusted local shell. Check Spark status and remaining daily quota:
+
+```sh
+npm run quota:firestore
+```
+
+This queries Cloud Billing and Cloud Monitoring APIs, not Firestore documents. It fails closed if billing is enabled, metrics are unavailable, or remaining usage cannot be calculated. Cloud Monitoring can lag; keep a quota reserve and do not proceed on uncertain or insufficient headroom.
+
+In Render, set `PRODUCTION_WRITES_PAUSED=true` while leaving `DATA_STORE_MODE=postgres`. Wait for every production instance to restart. The middleware returns HTTP 503 for all non-safe HTTP methods, while GET/HEAD/OPTIONS and health endpoints remain available. Startup schema bootstrap and data repairs are also skipped while paused. Stop any Render cron jobs or other out-of-process PostgreSQL/Firestore writers separately; the HTTP pause cannot stop them.
+
+Confirm the pause without sending a mutating application request:
+
+```sh
+curl --fail https://orrica-edge-backend-new.onrender.com/health/live
+curl --silent --show-error --include -X POST https://orrica-edge-backend-new.onrender.com/health/live
+```
+
+The second request must return HTTP 503 and `PRODUCTION_WRITES_PAUSED`. If not, stop and do not take the final snapshot.
+
+## Fresh backup and one reconciliation scan
+
+With production and background writes paused, take one fresh repeatable-read PostgreSQL backup:
 
 ```sh
 npm run backup:postgres
 ```
 
-Replace BACKUP_PATH below with the actual output file. Store it encrypted with restricted access.
+Use the exact `backups/pg-backup-<timestamp>.json` path printed by the command. Confirm its checksum, 27 model counts, restrictive file permissions, and age under 24 hours. Do not print or share backup contents.
+
+Recheck quota immediately before the scan:
 
 ```sh
-npm run migrate:firestore:dry-run -- --from-backup=BACKUP_PATH
+npm run quota:firestore
 ```
 
-Inspect integrity warnings privately, reconcile missing related records and duplicate keys, and verify recruiter-job relationships and target capacity. Obtain approval for any data reconciliation. Only after the dry run and target inspection are satisfactory, set FIRESTORE_MIGRATION_APPLY=true in the local process environment, then:
+Replace `<backup-file>` and the three quota placeholders with the fresh backup path and verified remaining values. Use a new plan filename if the chosen one already exists:
 
 ```sh
-npm run migrate:firestore:dry-run -- --apply --from-backup=BACKUP_PATH
-npx tsx src/scripts/verify-firestore-parity.ts --from-backup=BACKUP_PATH --project=rojgarai-4df11
+npm run reconcile:firestore:dry-run -- --from-backup=backups/pg-backup-<timestamp>.json --project=rojgarai-4df11 --read-budget=<remaining-reads> --write-budget=<remaining-writes> --delete-budget=<remaining-deletes> --writes-paused-confirmed --plan-file=backups/firestore-reconciliation-plan.json
 ```
 
-If interrupted use the same backup and checkpoint with --resume, not --fresh. A parity failure blocks deployment. Verify recruiter-job assignments separately using the relationship backfill/parity scripts before cutover.
+This performs the single paginated scan of the managed Firestore collections and `_uniqueLocks`, compares IDs and serialized values, and writes a mode-0600 local plan only. The plan includes fingerprints for optimistic concurrency checks, not document payloads. It identifies missing/mismatched documents, unchanged documents, verified stale root records/locks, and the monotonic candidate counter. Review the reported stale IDs before authorizing their deletion. Any integrity/lock conflict, stale identity mismatch, unavailable quota, or `fitsBudgets=false` blocks apply.
 
-## Deployment
+After inspecting the summary, check quota again; the scan has consumed reads. Apply only if current remaining quota covers the planned action reads, writes, deletes, and your reserve. Apply uses the saved plan and does not rescan collections:
 
-Use build command `npm ci && npm run build:firestore` from backend, start `npm start`, and set DATA_STORE_MODE=firestore only after parity passes. Keep the existing PostgreSQL configuration and database intact. Verify /health/ready reports Firestore connected. Test login/MFA, representative reads, job publishing, applications, candidate changes and role isolation with controlled fixtures. Reopen writes only after sign-off.
+```sh
+FIRESTORE_MIGRATION_APPLY=true npm run reconcile:firestore:apply -- --from-backup=backups/pg-backup-<timestamp>.json --project=rojgarai-4df11 --read-budget=<current-remaining-reads> --write-budget=<current-remaining-writes> --delete-budget=<current-remaining-deletes> --writes-paused-confirmed --approve-stale-deletes=<reviewed-stale-count> --plan-file=backups/firestore-reconciliation-plan.json
+```
+
+On interruption or a quota stop, do not rerun dry-run or create a fresh plan. Recheck quota and resume the same checkpoint and plan:
+
+```sh
+FIRESTORE_MIGRATION_APPLY=true npm run reconcile:firestore:apply -- --resume --from-backup=backups/pg-backup-<timestamp>.json --project=rojgarai-4df11 --read-budget=<current-remaining-reads> --write-budget=<current-remaining-writes> --delete-budget=<current-remaining-deletes> --writes-paused-confirmed --approve-stale-deletes=<reviewed-stale-count> --plan-file=backups/firestore-reconciliation-plan.json
+```
+
+The same backup checksum, plan file, chunk size, target project, and database are required. No checkpoint is permission to bypass a source, lock, counter, or quota conflict.
+
+## One final complete parity verification
+
+With writes still paused, check quota one more time and supply the verified remaining read count:
+
+```sh
+npm run quota:firestore
+npm run verify:firestore:parity -- --from-backup=backups/pg-backup-<timestamp>.json --project=rojgarai-4df11 --read-budget=<remaining-reads>
+```
+
+The parity gate compares every expected document and lock, collection counts, and the candidate counter. Do not deploy or unpause writes unless it reports `passed: true`. A failed or budget-blocked verification means stop and investigate; do not repeat collection scans unnecessarily.
+
+## Render deployment
+
+Do not set `DATA_STORE_MODE=firestore` until reconciliation and final parity pass. Then configure the Render service:
+
+- Root directory: `backend`
+- Build command: `npm ci && npm run build:firestore`
+- Start command: `npm start`
+- Keep `DATABASE_URL` and PostgreSQL running.
+- Set `DATA_STORE_MODE=firestore`
+- Set `FIREBASE_REQUIRED=true`
+- Keep `PRODUCTION_WRITES_PAUSED=true` during deploy and smoke checks.
+- Keep `FIREBASE_PROJECT_ID=rojgarai-4df11` and the existing service-account secret.
+- Leave `FIRESTORE_MIGRATION_APPLY` unset/false in Render.
+
+After deployment, verify readiness and one approved read-only production path while the pause remains on:
+
+```sh
+curl --fail https://orrica-edge-backend-new.onrender.com/health/ready
+```
+
+Only after those checks pass, set `PRODUCTION_WRITES_PAUSED=false` in Render and confirm the restart completed. PostgreSQL remains preserved for rollback.
 
 ## Rollback
 
-Before reopening writes, rollback to the prior deployment and DATA_STORE_MODE=postgres if a gate fails. If Firestore has accepted production writes, stop writes first and reconcile those changes back into PostgreSQL before rollback; switching blindly can lose data. Do not delete either database.
+If parity or the paused smoke check fails, keep writes paused, set `DATA_STORE_MODE=postgres` and `FIREBASE_REQUIRED=false`, then deploy/restart and verify `/health/ready` before reopening writes.
+
+If Firestore has accepted writes after reopening, first pause writes again. Do not switch to PostgreSQL until Firestore-only changes have been safely reconciled back to PostgreSQL and verified; otherwise rollback can lose data. Never delete either datastore or enable billing as a workaround.
