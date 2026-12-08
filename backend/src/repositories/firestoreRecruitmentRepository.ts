@@ -7,6 +7,7 @@ import {
   generateApplicationCode,
 } from '../utils/codeGenerators';
 import {
+  FirestoreHttpError,
   assertValidDocId,
   createFirestoreModelDoc,
   fetchDocsByIds,
@@ -389,6 +390,16 @@ export async function submitFirestoreJobApplication(params: {
     db
   );
 
+  // Legacy rows may predate unique locks. Check them before the transaction;
+  // all new applications still acquire the composite lock atomically.
+  if (preExisting) {
+    const legacyDuplicate = await db.collection(FIRESTORE_COLLECTIONS.applications)
+      .where('candidateId', '==', String(preExisting.id)).get();
+    if (legacyDuplicate.docs.some(doc => doc.data().jobId === params.job.id)) {
+      throw new Error('DUPLICATE_APPLICATION');
+    }
+  }
+
   const generatedCandidateCode = preExisting?.candidateCode
     ? String(preExisting.candidateCode)
     : await generateCandidateCode();
@@ -397,13 +408,17 @@ export async function submitFirestoreJobApplication(params: {
   const nowIso = new Date().toISOString();
 
   const result = await runFirestoreTransaction(async (tx) => {
+    const currentJob = await tx.get(db.collection(FIRESTORE_COLLECTIONS.jobs).doc(String(params.job.id)));
+    if (!currentJob.exists || currentJob.data()?.status !== 'PUBLISHED') {
+      throw new FirestoreHttpError(404, 'Target job opening is unavailable or closed.');
+    }
     const emailOwnerLockRef = preExisting
       ? null
       : db
           .collection(FIRESTORE_COLLECTIONS.uniqueLocks)
           .doc(
             buildUniqueLockKeys(
-              { email: normalizedEmail },
+              { id: 'lookup', email: normalizedEmail },
               {
                 prismaModel: 'candidate',
                 pgTable: 'candidates',
@@ -464,7 +479,7 @@ export async function submitFirestoreJobApplication(params: {
       dateFields: [],
     };
     const appDuplicateLock = buildUniqueLockKeys(
-      { jobId: params.job.id, candidateId },
+      { id: 'lookup', jobId: params.job.id, candidateId },
       appLockSpec
     )[0];
     if (appDuplicateLock) {
@@ -863,6 +878,9 @@ export async function updateFirestoreApplicationStageAtomic(params: {
   const candidateId = String(params.application.candidateId);
 
   const updated = await runFirestoreTransaction(async (tx) => {
+    const candidateRef = db.collection(FIRESTORE_COLLECTIONS.candidates).doc(candidateId);
+    const candidateSnapshot = await tx.get(candidateRef);
+    if (!candidateSnapshot.exists) throw new Error('Linked candidate not found');
     const nextApplication = await updateFirestoreModelDoc<Record<string, any>>(
       'application',
       appId,
@@ -880,16 +898,7 @@ export async function updateFirestoreApplicationStageAtomic(params: {
       }
     );
 
-    await updateFirestoreModelDoc(
-      'candidate',
-      candidateId,
-      { status: params.stageString },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['email', 'phone', 'candidateCode'],
-      }
-    );
+    tx.update(candidateRef, { status: params.stageString, updatedAt: new Date().toISOString() });
 
     await createFirestoreModelDoc(
       'candidateTimeline',
@@ -999,6 +1008,10 @@ export async function scheduleFirestoreInterviewAtomic(params: {
   const interviewId = randomUUID();
 
   const created = await runFirestoreTransaction(async (tx) => {
+    const appRef = db.collection(FIRESTORE_COLLECTIONS.applications).doc(String(params.application.id));
+    const candidateRef = db.collection(FIRESTORE_COLLECTIONS.candidates).doc(String(params.application.candidateId));
+    const [appSnapshot, candidateSnapshot] = await tx.getAll(appRef, candidateRef);
+    if (!appSnapshot.exists || !candidateSnapshot.exists) throw new Error('Linked application or candidate not found');
     const doc = await createFirestoreModelDoc<Record<string, any>>(
       'interview',
       {
@@ -1013,27 +1026,9 @@ export async function scheduleFirestoreInterviewAtomic(params: {
       { db, tx }
     );
 
-    await updateFirestoreModelDoc(
-      'application',
-      String(params.application.id),
-      { stage: 'INTERVIEW', recruiterId: params.effectiveRecruiterId },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['applicationCode', 'jobId_candidateId'],
-      }
-    );
-
-    await updateFirestoreModelDoc(
-      'candidate',
-      String(params.application.candidateId),
-      { status: 'INTERVIEW' },
-      {
-        db,
-        tx,
-        skipUniqueFields: ['email', 'phone', 'candidateCode'],
-      }
-    );
+    const updatedAt = new Date().toISOString();
+    tx.update(appRef, { stage: 'INTERVIEW', recruiterId: params.effectiveRecruiterId, updatedAt });
+    tx.update(candidateRef, { status: 'INTERVIEW', updatedAt });
 
     await createFirestoreModelDoc(
       'candidateActivity',

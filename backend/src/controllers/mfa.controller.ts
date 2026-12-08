@@ -18,7 +18,7 @@ const setupSchema = z.object({
 
 const challengeSchema = z.object({
   token: z.string().regex(/^\d{6}$/, 'Authentication code must be 6 digits').optional(),
-  backupCode: z.string().regex(/^\d{4}-\d{4}$/, 'Invalid backup code format').optional(),
+  backupCode: z.string().regex(/^[0-9a-f]{4}-[0-9a-f]{4}$/i, 'Invalid backup code format').optional(),
 }).refine((data) => Boolean(data.token || data.backupCode), {
   message: 'Authentication code or backup code is required',
 });

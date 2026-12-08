@@ -12,6 +12,10 @@ import {
   requireFirestoreDb,
 } from './config/firebase';
 import { errorHandler } from './middlewares/error.middleware';
+import {
+  getProductionWritePauseState,
+  productionWritePauseMiddleware,
+} from './middlewares/production-write-pause.middleware';
 import { prisma } from './prisma/client';
 import { isFirestoreRuntime } from './repositories/dataStoreConfig';
 import { FIRESTORE_COLLECTIONS } from './migration/firestoreSchema';
@@ -103,6 +107,7 @@ const generalLimiter = rateLimit({
   },
 });
 app.use('/api/', generalLimiter);
+app.use(productionWritePauseMiddleware);
 
 // Body Parsers
 app.use(express.json({ limit: '10mb' }));
@@ -327,16 +332,25 @@ const validateEmailConfig = () => {
 const startServer = async () => {
   try {
     const firestoreOnly = isFirestoreRuntime();
+    const writePauseState = getProductionWritePauseState();
     const firebaseApp = initializeFirebase({ required: firestoreOnly });
 
-    if (!firestoreOnly) {
+    if (writePauseState === 'open' && !firestoreOnly) {
       await ensureDatabaseSchema();
+    } else if (writePauseState !== 'open') {
+      console.warn(
+        `[STARTUP] Production writes are paused${writePauseState === 'invalid' ? ' because PRODUCTION_WRITES_PAUSED is invalid' : ''}; skipping schema bootstrap and data repairs.`
+      );
     } else {
+      const probe = await verifyFirebaseConnection(5000);
+      if (!probe.ok) throw new Error('Firestore startup readiness check failed');
       console.log('[STARTUP] DATA_STORE_MODE=firestore active; skipping PostgreSQL DDL bootstrap.');
     }
 
-    await repairLegacyClientNames();
-    await ensureDefaultUniversalForm();
+    if (writePauseState === 'open' && !firestoreOnly) {
+      await repairLegacyClientNames();
+      await ensureDefaultUniversalForm();
+    }
     validateEmailConfig();
 
     if (firebaseApp) {
@@ -351,6 +365,10 @@ const startServer = async () => {
     }
   } catch (err) {
     console.error('[STARTUP] Initialization warning:', err);
+    if (isFirestoreRuntime()) {
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (process.env.NODE_ENV !== 'test') {

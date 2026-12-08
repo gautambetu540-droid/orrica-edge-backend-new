@@ -15,6 +15,9 @@ if (isProduction) {
   if (dataStoreMode === 'firestore' && !process.env.FIREBASE_SERVICE_ACCOUNT && !process.env.FIRESTORE_EMULATOR_HOST) {
     missingSecrets.push('FIREBASE_SERVICE_ACCOUNT');
   }
+  if (dataStoreMode === 'firestore' && missingSecrets.length > 0) {
+    throw new Error(`Missing required Firestore production configuration: ${missingSecrets.join(', ')}`);
+  }
   if (missingSecrets.length > 0) {
     console.warn(
       `[SECURITY NOTICE] Missing environment variable(s) on production host: ${missingSecrets.join(

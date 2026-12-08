@@ -101,29 +101,28 @@ To avoid Firestore `1 MB` document limits and unbounded array growth while suppo
    2. Export all 27 tables in dependency order (`clients`, `users`, `recruiter_permissions`, `jobs`, `candidates`, `applications`, `interviews`, `assessments`, `assessment_attempts`, timelines/activities, commercial/forms/CMS).
    3. Commit in Firestore `WriteBatch` chunks of `<= 400` ops with `set(..., { merge: true })` so retries are safe.
    4. Run the dry-run Spark quota & referential integrity auditor across all 27 collections before writing.
+- `PRODUCTION_WRITES_PAUSED=true` blocks every non-safe HTTP method with 503 and skips startup schema bootstrap/data repairs. GET/HEAD/OPTIONS and health endpoints remain available. Stop external writers and Render cron jobs separately.
+- `npm run quota:firestore` checks billing-disabled status and current daily Firestore usage through Cloud Billing/Monitoring APIs. It does not read Firestore documents and fails closed if usage cannot be verified; Cloud Monitoring lag requires an explicit reserve.
+- Incremental reconciliation in `src/scripts/reconcile-postgres-to-firestore.ts` requires a checksum-valid PostgreSQL backup no older than 24 hours and `--project=rojgarai-4df11`. Take the fresh backup after writes are paused. Both scan and apply require `--writes-paused-confirmed`. `npm run reconcile:firestore:dry-run` performs one paginated scan of managed root collections and `_uniqueLocks`, compares serialized content, and saves a mode-0600 plan with document fingerprints but no document payloads. It plans writes only for missing/mismatched documents, deletes only verified target-only records/obsolete locks, and synchronizes the monotonic candidate counter. Inspect the stale IDs and pass the exact reviewed count with `--approve-stale-deletes=<count>`. `npm run reconcile:firestore:apply` consumes that plan without rescanning; it rechecks the exact observed documents transactionally, validates PostgreSQL against the backup, enforces separate read/write/delete budgets, and checkpoints each batch. Use the same plan/checkpoint with `--resume` after interruption.
 
-### Phase 3 — Shadow Dual-Write & Live Parity Verification
-- Enable `DATA_STORE_MODE=dual` (PostgreSQL remains source of truth for reads; mutations persist to PostgreSQL first and replicate to Firestore with retry/dead-letter logging on failures so user requests never fail due to shadow sync).
-- Run parity checks comparing PostgreSQL vs. Firestore counts for active candidates, archived candidates, jobs, applications, assessment attempts, and dashboard summaries.
+### Phase 3 — Final Parity Gate
+- `dual` mode is not implemented and is rejected by `getDataStoreStatus`; do not enable it.
+- Keep production writes paused through the single reconciliation scan, checkpointed apply, and one complete `npm run verify:firestore:parity` run. The parity gate checks every expected record and unique lock, collection counts, and the candidate counter.
 
 ### Phase 4 — Controlled Feature-Flag Read Cutover
-- Add per-domain read toggles (`FIRESTORE_READ_DOMAINS=blogs,jobs,publicForms,...`):
-  1. Public read-heavy domains (`blogs`, `jobs`, `seo`)
-  2. Public write domains (`inquiries`, `publicForms`, `universalForms`)
-  3. Core ATS (`candidates`, `applications`, `interviews`, `assessments`, `assessmentAttempts`)
-  4. Team management & analytics (`recruiters`, `teamLeader`, `subAdmin`, `dashboard`, `teamCalling`)
-  5. Authentication & tokens (`auth`, `users`, `mfa`, `notifications`, `auditLogs`)
-- Run end-to-end API smoke suite against staging/Render after each cutover wave.
+- Only after parity passes, deploy with `DATA_STORE_MODE=firestore`, `FIREBASE_REQUIRED=true`, and `PRODUCTION_WRITES_PAUSED=true`. Confirm readiness and a minimal approved read-only API smoke check, then set the pause to `false`.
+- `FIRESTORE_READ_DOMAINS` does not provide a production cutover while mode is `postgres`; Firestore mode routes reads through the Firestore repositories.
 
 ### Phase 5 — Stabilization Soak & Final Prisma Retirement
-- Maintain PostgreSQL hot-standby dual-write (read from Firestore, mirror writes to PostgreSQL as instant rollback insurance) for a minimum 7–14 day production soak window.
-- Decommission Prisma and PostgreSQL (`DATABASE_URL`) **only after** zero parity drift, zero error spikes, and explicit sign-off.
+- Keep PostgreSQL, Prisma, and `DATABASE_URL` available for the soak and rollback. There is no PostgreSQL mirror while Firestore is primary.
+- After Firestore accepts writes, pause production again and reconcile those Firestore-only changes back to PostgreSQL before switching back. Do not decommission PostgreSQL until zero parity drift, zero error spikes, and explicit sign-off.
 
 ---
 
 ## 5. Rollback Strategy
 
-- **Instant Runtime Rollback:** Set `DATA_STORE_MODE=postgres` (or remove domain from `FIRESTORE_READ_DOMAINS`) in Render Environment Variables and redeploy/restart. Zero code rollback needed during Phases 1–4.
+- **Before Firestore writes are reopened:** Keep writes paused, set `DATA_STORE_MODE=postgres` and `FIREBASE_REQUIRED=false` in Render, restart, verify PostgreSQL readiness, then unpause.
+- **After Firestore writes are accepted:** Pause writes and reconcile Firestore-only changes back to PostgreSQL before changing datastore mode. Switching directly can lose data.
 - **No Destructive Changes Until Sign-Off:** Existing PostgreSQL tables, `prisma/schema.prisma`, `prisma/migrations/`, and `src/prisma/client.ts` stay intact throughout Phases 0–4.
 
 ---

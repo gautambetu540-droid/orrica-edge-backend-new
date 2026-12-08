@@ -192,6 +192,13 @@ router.patch(
 );
 
 router.get(
+  '/changes',
+  authenticateJwt,
+  requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  getCandidateChanges
+);
+
+router.get(
   '/:id',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
@@ -218,12 +225,7 @@ router.patch(
   updateCandidate
 );
 
-router.get(
-  '/changes',
-  authenticateJwt,
-  requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
-  getCandidateChanges
-);
+
 
 router.post(
   '/status/bulk',

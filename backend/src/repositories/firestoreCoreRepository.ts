@@ -97,6 +97,9 @@ export async function runFirestoreTransaction<T>(
         await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }
+      if ((err as any)?.code === 6 || (err as any)?.code === 'ALREADY_EXISTS') {
+        throw new FirestoreHttpError(409, 'A record with this unique value already exists.', 'UNIQUE_CONSTRAINT_VIOLATION');
+      }
       throw err;
     }
   }
@@ -312,6 +315,8 @@ export async function createFirestoreModelDoc<T extends Record<string, any> = Re
   const lockRefs = locks.map((l) => db.collection(FIRESTORE_COLLECTIONS.uniqueLocks).doc(l.lockId));
 
   const execute = async (tx: Transaction) => {
+    // Nested creates use atomic create preconditions instead of reading after earlier writes.
+    if (!options?.tx) {
     const snapshots = await tx.getAll(docRef, ...lockRefs);
     if (snapshots[0].exists) {
       throw new FirestoreHttpError(409, `${spec.prismaModel} record already exists.`, 'DOCUMENT_EXISTS');
@@ -325,6 +330,7 @@ export async function createFirestoreModelDoc<T extends Record<string, any> = Re
           'UNIQUE_CONSTRAINT_VIOLATION'
         );
       }
+    }
     }
     tx.create(docRef, data);
     locks.forEach((lock, i) => {

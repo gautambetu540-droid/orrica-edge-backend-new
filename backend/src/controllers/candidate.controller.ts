@@ -1914,7 +1914,7 @@ export const deleteCandidate = async (req: Request, res: Response, next: NextFun
           },
           select: { id: true, candidateCode: true, fullName: true, email: true },
         });
-    if (!existing) {
+    if (!existing || !(await canAccessCandidate(req, identifier))) {
       sendError(res, 'Candidate not found', 404);
       return;
     }

@@ -23,10 +23,17 @@
     "migrate:dynamodb": "tsx src/scripts/migrate-dynamodb.ts",
     "backup:postgres": "tsx src/scripts/backup-postgres.ts",
     "migrate:firestore:dry-run": "tsx src/scripts/migrate-postgres-to-firestore.ts",
+    "reconcile:firestore:dry-run": "tsx src/scripts/reconcile-postgres-to-firestore.ts --dry-run",
+    "reconcile:firestore:apply": "tsx src/scripts/reconcile-postgres-to-firestore.ts --apply",
+    "verify:firestore:parity": "tsx src/scripts/verify-firestore-parity.ts",
+    "quota:firestore": "tsx src/scripts/verify-firestore-spark-quota.ts",
+    "test:firestore-reconciliation": "tsx src/scripts/test-firestore-reconciliation.ts",
+    "test:production-write-pause": "tsx src/scripts/test-production-write-pause.ts",
     "test:firestore-resume": "tsx src/scripts/test-firestore-resume.ts",
     "seed:subadmin": "tsx src/scripts/seed-subadmin.ts",
     "test:email": "tsx src/scripts/test-email.ts",
-    "test:firebase": "tsx src/scripts/test-firebase-connection.ts"
+    "test:firebase": "tsx src/scripts/test-firebase-connection.ts",
+    "build:firestore": "prisma generate && tsc"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.712.0",
