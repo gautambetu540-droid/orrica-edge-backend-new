@@ -15,6 +15,7 @@ import {
   PRISMA_TO_FIRESTORE_MAPPINGS,
   serializeRecordForFirestore,
 } from '../migration/firestoreSchema';
+import { FIRESTORE_PRODUCTION_TRAFFIC_RESERVE } from '../migration/manualFirestoreQuota';
 import {
   analyzeAndPlanMigration,
   fingerprintFirestoreRecord,
@@ -30,6 +31,12 @@ import {
   type Firestore,
   type QueryDocumentSnapshot,
 } from 'firebase-admin/firestore';
+import {
+  applyApprovedJobConflictResolution,
+  createApprovedJobConflictResolution,
+  createAmendedReconciliationCheckpoint,
+  type ApprovedJobConflictResolution,
+} from '../migration/approvedJobConflict';
 
 const TARGET_PROJECT_ID = 'rojgarai-4df11';
 const MAX_BACKUP_AGE_HOURS = 24;
@@ -80,13 +87,15 @@ interface ReconciliationAction {
   reason?: 'stale_document' | 'stale_unique_lock';
 }
 
-interface PersistedReconciliationPlan {
-  schemaVersion: 1;
+export interface PersistedReconciliationPlan {
+  schemaVersion: 1 | 2 | 3;
   targetProject: string;
   databaseId: string;
   backupChecksumSha256: string;
   scanReads: number;
   actions: ReconciliationAction[];
+  approvedConflictResolution?: ApprovedJobConflictResolution;
+  additionalApprovedConflictResolutions?: ApprovedJobConflictResolution[];
   counter: {
     action: 'insert' | 'update' | 'skip';
     expected: Record<string, unknown>;
@@ -430,7 +439,7 @@ const readCurrentState = async (
   };
 };
 
-const defaultPlanPath = (databaseId: string, backupChecksumSha256: string): string => {
+export const defaultPlanPath = (databaseId: string, backupChecksumSha256: string): string => {
   const safeDb = databaseId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return path.resolve(
     process.cwd(),
@@ -439,7 +448,7 @@ const defaultPlanPath = (databaseId: string, backupChecksumSha256: string): stri
   );
 };
 
-const defaultReconciliationCheckpointPath = (
+export const defaultReconciliationCheckpointPath = (
   databaseId: string,
   backupChecksumSha256: string,
   planChecksumSha256: string
@@ -452,10 +461,10 @@ const defaultReconciliationCheckpointPath = (
   );
 };
 
-const planChecksum = (plan: Omit<PersistedReconciliationPlan, 'planChecksumSha256'>): string =>
+export const planChecksum = (plan: Omit<PersistedReconciliationPlan, 'planChecksumSha256'>): string =>
   crypto.createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 
-const saveReconciliationPlan = (
+export const saveReconciliationPlan = (
   planPath: string,
   plan: Omit<PersistedReconciliationPlan, 'planChecksumSha256'>
 ): PersistedReconciliationPlan => {
@@ -478,7 +487,7 @@ const saveReconciliationPlan = (
   return persisted;
 };
 
-const loadReconciliationPlan = (
+export const loadReconciliationPlan = (
   planPath: string,
   backupChecksumSha256: string,
   databaseId: string
@@ -489,13 +498,27 @@ const loadReconciliationPlan = (
   const parsed = JSON.parse(fs.readFileSync(planPath, 'utf8')) as PersistedReconciliationPlan;
   const { planChecksumSha256: suppliedChecksum, ...payload } = parsed;
   if (
-    parsed.schemaVersion !== 1 ||
+    (parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2 && parsed.schemaVersion !== 3) ||
     parsed.targetProject !== TARGET_PROJECT_ID ||
     parsed.databaseId !== databaseId ||
     parsed.backupChecksumSha256 !== backupChecksumSha256 ||
     suppliedChecksum !== planChecksum(payload)
   ) {
     throw new Error('Reconciliation plan integrity, project, database, or backup binding check failed.');
+  }
+  if (
+    (parsed.schemaVersion === 1 &&
+      (parsed.approvedConflictResolution !== undefined ||
+        parsed.additionalApprovedConflictResolutions !== undefined)) ||
+    (parsed.schemaVersion === 2 &&
+      (parsed.approvedConflictResolution === undefined ||
+        parsed.additionalApprovedConflictResolutions !== undefined)) ||
+    (parsed.schemaVersion === 3 &&
+      (parsed.approvedConflictResolution === undefined ||
+        !Array.isArray(parsed.additionalApprovedConflictResolutions) ||
+        parsed.additionalApprovedConflictResolutions.length === 0))
+  ) {
+    throw new Error('Reconciliation plan amendment metadata is invalid.');
   }
   if (
     !Array.isArray(parsed.actions) ||
@@ -542,6 +565,49 @@ const loadReconciliationPlan = (
     throw new Error('Reconciliation plan counter state is invalid.');
   }
   return parsed;
+};
+
+export const applyPlanConflictResolutionToSourceItems = (
+  plan: PersistedReconciliationPlan,
+  sourceItems: Map<string, MigrationBatchItem>,
+  backupChecksumSha256: string
+): Map<string, MigrationBatchItem> => {
+  if (plan.schemaVersion === 1) return sourceItems;
+  const effectiveItems = new Map(sourceItems);
+  const resolutions = [
+    plan.approvedConflictResolution,
+    ...(plan.additionalApprovedConflictResolutions || []),
+  ];
+  const seenPaths = new Set<string>();
+  for (const resolution of resolutions) {
+    if (!resolution || resolution.backupChecksumSha256 !== backupChecksumSha256) {
+      throw new Error('Reconciliation plan conflict resolution is not bound to the verified backup.');
+    }
+    const key = itemKey(resolution.collection, resolution.docId);
+    if (seenPaths.has(key)) {
+      throw new Error('Reconciliation plan contains duplicate conflict resolutions.');
+    }
+    seenPaths.add(key);
+    const action = plan.actions.find(
+      (candidate) =>
+        candidate.collection === resolution.collection &&
+        candidate.docId === resolution.docId
+    );
+    const sourceItem = sourceItems.get(key);
+    if (
+      !action ||
+      action.kind !== 'upsert' ||
+      action.observedFingerprint !== resolution.observedFingerprint ||
+      !sourceItem
+    ) {
+      throw new Error('Reconciliation plan conflict resolution does not match its upsert action.');
+    }
+    effectiveItems.set(
+      key,
+      applyApprovedJobConflictResolution(sourceItem, resolution, backupChecksumSha256)
+    );
+  }
+  return effectiveItems;
 };
 
 const createPersistedPlan = (
@@ -596,7 +662,7 @@ const createPersistedPlan = (
   };
 };
 
-const verifyFirebaseTarget = (): Firestore => {
+export const verifyFirebaseTarget = (): Firestore => {
   const configuredProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
   if (configuredProjectId && configuredProjectId !== TARGET_PROJECT_ID) {
     throw new Error('FIREBASE_PROJECT_ID does not match the approved target project.');
@@ -628,6 +694,7 @@ const applyReconciliationBatch = async (
   db: Firestore,
   slice: ReconciliationAction[],
   sourceItems: Map<string, MigrationBatchItem>,
+  effectiveSourceItems: Map<string, MigrationBatchItem>,
   writeBudgetRemaining: number,
   deleteBudgetRemaining: number
 ): Promise<{
@@ -733,8 +800,11 @@ const applyReconciliationBatch = async (
           continue;
         }
 
-        const item = sourceItems.get(itemKey(action.collection, action.docId));
-        if (!item) throw new Error(`Missing verified source item for ${action.collection}/${action.docId}.`);
+        const sourceItem = sourceItems.get(itemKey(action.collection, action.docId));
+        const item = effectiveSourceItems.get(itemKey(action.collection, action.docId));
+        if (!sourceItem || !item) {
+          throw new Error(`Missing verified source item for ${action.collection}/${action.docId}.`);
+        }
         if (snapshot.exists && isFirestoreRecordEqual(current, item.data)) continue;
         if (currentFingerprint !== action.observedFingerprint) {
           throw new Error(
@@ -838,6 +908,36 @@ const parseBudgetArg = (flag: string, maximum: number): number => {
   return value;
 };
 
+const parseProductionTrafficReserves = (): {
+  reads: number;
+  writes: number;
+  deletes: number;
+} => {
+  const reserve = {
+    reads: parseBudgetArg('--traffic-read-reserve', FIRESTORE_SPARK_LIMITS.dailyReads),
+    writes: parseBudgetArg('--traffic-write-reserve', FIRESTORE_SPARK_LIMITS.dailyWrites),
+    deletes: parseBudgetArg('--traffic-delete-reserve', FIRESTORE_SPARK_LIMITS.dailyDeletes),
+  };
+  for (const key of Object.keys(reserve) as Array<keyof typeof reserve>) {
+    if (reserve[key] < FIRESTORE_PRODUCTION_TRAFFIC_RESERVE[key]) {
+      throw new Error(
+        `--traffic-${key.slice(0, -1)}-reserve must be at least ${FIRESTORE_PRODUCTION_TRAFFIC_RESERVE[key]}.`
+      );
+    }
+  }
+  return reserve;
+};
+
+const estimateParityReads = (items: MigrationBatchItem[]): number => {
+  const counts = new Map<string, number>();
+  for (const item of items) counts.set(item.collection, (counts.get(item.collection) || 0) + 1);
+  const aggregateQueryReads = [
+    ...PRISMA_TO_FIRESTORE_MAPPINGS.map((spec) => spec.firestoreCollection),
+    FIRESTORE_COLLECTIONS.uniqueLocks,
+  ].reduce((sum, collection) => sum + Math.max(1, Math.ceil((counts.get(collection) || 0) / 1000)), 0);
+  return items.length + aggregateQueryReads + 1;
+};
+
 const recordsByCollection = (items: MigrationBatchItem[]): Record<string, number> => {
   const counts: Record<string, number> = {};
   for (const item of items) counts[item.collection] = (counts[item.collection] || 0) + 1;
@@ -863,6 +963,7 @@ async function runCli(): Promise<void> {
   const readBudget = parseBudgetArg('--read-budget', FIRESTORE_SPARK_LIMITS.dailyReads);
   const writeBudget = parseBudgetArg('--write-budget', FIRESTORE_SPARK_LIMITS.dailyWrites);
   const deleteBudget = parseBudgetArg('--delete-budget', FIRESTORE_SPARK_LIMITS.dailyDeletes);
+  const trafficReserve = parseProductionTrafficReserves();
   const resume = process.argv.includes('--resume');
   if (resume && !apply) throw new Error('--resume requires --apply.');
   if (!process.argv.includes('--writes-paused-confirmed')) {
@@ -932,11 +1033,18 @@ async function runCli(): Promise<void> {
       (persistedPlan.counter.action === 'skip' ? 0 : 1);
     const plannedDeletes = persistedPlan.actions.filter((action) => action.kind === 'delete').length;
     const applyReadOperations = persistedPlan.actions.length + 1;
+    const parityReadOperations = estimateParityReads(planned.batches);
+    const readSafetyBuffer = Math.ceil((applyReadOperations + parityReadOperations) * 0.1);
+    const totalRequiredReads =
+      current.reads +
+      applyReadOperations +
+      parityReadOperations +
+      readSafetyBuffer +
+      trafficReserve.reads;
     const fitsBudgets =
-      current.reads <= readBudget &&
-      plannedWrites <= writeBudget &&
-      plannedDeletes <= deleteBudget &&
-      current.reads + applyReadOperations <= readBudget;
+      totalRequiredReads <= readBudget &&
+      plannedWrites + trafficReserve.writes <= writeBudget &&
+      plannedDeletes + trafficReserve.deletes <= deleteBudget;
 
     console.log(JSON.stringify({
       mode: 'DRY-RUN',
@@ -982,7 +1090,10 @@ async function runCli(): Promise<void> {
       quotaEstimate: {
         reconciliationScanReads: current.reads,
         applyReadOperations,
-        totalReadsForDryRunAndApply: current.reads + applyReadOperations,
+        finalParityReadOperations: parityReadOperations,
+        applyAndParityRetrySafetyBuffer: readSafetyBuffer,
+        productionTrafficReserve: trafficReserve,
+        totalReadsRequiredIncludingReserve: totalRequiredReads,
         plannedWrites,
         plannedDeletes,
         providedReadBudget: readBudget,
@@ -1002,6 +1113,11 @@ async function runCli(): Promise<void> {
     throw new Error('Set FIREBASE_PROJECT_ID to the approved target before applying.');
   }
   const persistedPlan = loadReconciliationPlan(planPath, backup.checksum, databaseId);
+  const effectiveSourceItems = applyPlanConflictResolutionToSourceItems(
+    persistedPlan,
+    sourceItems,
+    backup.checksum
+  );
   const rawDeleteApproval = process.argv
     .find((arg) => arg.startsWith('--approve-stale-deletes='))
     ?.slice('--approve-stale-deletes='.length);
@@ -1089,9 +1205,18 @@ async function runCli(): Promise<void> {
     remainingActions.filter((action) => action.kind === 'upsert').length +
     (!checkpoint.counterWritten && persistedPlan.counter.action !== 'skip' ? 1 : 0);
   const requiredDeletes = remainingActions.filter((action) => action.kind === 'delete').length;
-  if (requiredReads > readBudget || requiredWrites > writeBudget || requiredDeletes > deleteBudget) {
+  const parityReadOperations = estimateParityReads(planned.batches);
+  const readSafetyBuffer = Math.ceil((requiredReads + parityReadOperations) * 0.1);
+  if (
+    requiredReads + parityReadOperations + readSafetyBuffer + trafficReserve.reads > readBudget ||
+    requiredWrites + trafficReserve.writes > writeBudget ||
+    requiredDeletes + trafficReserve.deletes > deleteBudget
+  ) {
     throw new Error(
-      `Remaining quota is below the checkpointed plan (reads=${requiredReads}, writes=${requiredWrites}, deletes=${requiredDeletes}); no new batch was started.`
+      `Remaining quota cannot cover the checkpointed reconciliation, final parity, retry buffer, and production traffic reserve ` +
+      `(reconciliation reads=${requiredReads}, parity reads=${parityReadOperations}, read safety buffer=${readSafetyBuffer}, ` +
+      `read reserve=${trafficReserve.reads}, writes=${requiredWrites}+${trafficReserve.writes}, ` +
+      `deletes=${requiredDeletes}+${trafficReserve.deletes}); no new batch was started.`
     );
   }
 
@@ -1104,6 +1229,7 @@ async function runCli(): Promise<void> {
       db,
       actionChunks[batchIndex],
       sourceItems,
+      effectiveSourceItems,
       writeBudget - writes,
       deleteBudget - deletes
     );
@@ -1154,7 +1280,7 @@ async function runCli(): Promise<void> {
   if (stoppedForQuota) process.exitCode = 1;
 }
 
-const firestoreDatabaseId = (db: Firestore): string =>
+export const firestoreDatabaseId = (db: Firestore): string =>
   String((db as unknown as { databaseId?: string }).databaseId || '(default)');
 
 if (require.main === module) {

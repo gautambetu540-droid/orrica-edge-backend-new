@@ -1,6 +1,7 @@
 import { getApps } from 'firebase-admin/app';
 import { FIRESTORE_SPARK_LIMITS } from '../migration/firestoreSchema';
 import { initializeFirebase, parseFirebaseServiceAccount } from '../config/firebase';
+import { calculateManualFirestoreQuotaBudget } from '../migration/manualFirestoreQuota';
 
 const TARGET_PROJECT_ID = 'rojgarai-4df11';
 
@@ -16,9 +17,50 @@ interface MonitoringResponse {
   nextPageToken?: string;
 }
 
+interface GoogleApiError {
+  error?: {
+    status?: string;
+    message?: string;
+    errors?: Array<{ reason?: string }>;
+    details?: Array<{
+      reason?: string;
+      metadata?: Record<string, string>;
+    }>;
+  };
+}
+
 interface TokenCredential {
   getAccessToken(): Promise<{ access_token: string }>;
 }
+
+const argValue = (name: string): string | undefined =>
+  process.argv.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+
+const requiredCountArg = (name: string): number => {
+  const raw = argValue(name);
+  if (raw === undefined || !/^(0|[1-9]\d*)$/.test(raw)) {
+    throw new Error(`Manual quota mode requires ${name}=<verified-whole-number>.`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) throw new Error(`${name} exceeds the safe integer range.`);
+  return value;
+};
+
+const safeString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length <= 512 ? value : undefined;
+
+const extractPermission = (error: GoogleApiError['error']): string | undefined => {
+  for (const detail of error?.details || []) {
+    const permission = safeString(detail.metadata?.permission);
+    if (permission && /^[a-zA-Z0-9.]+$/.test(permission)) return permission;
+  }
+  const match = error?.message?.match(/permission ['"]([a-zA-Z0-9.]+)['"]/i);
+  return match?.[1];
+};
+
+const extractReason = (error: GoogleApiError['error']): string | undefined =>
+  (error?.details || []).map((detail) => safeString(detail.reason)).find(Boolean) ||
+  (error?.errors || []).map((entry) => safeString(entry.reason)).find(Boolean);
 
 const pacificMidnight = (now: Date): Date => {
   const dateParts = new Intl.DateTimeFormat('en-US', {
@@ -66,7 +108,32 @@ const fetchJson = async <T>(url: URL, accessToken: string): Promise<T> => {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!response.ok) {
-    throw new Error(`Google Cloud API request failed (${response.status} ${response.statusText}).`);
+    let apiError: GoogleApiError['error'];
+    try {
+      apiError = (await response.json() as GoogleApiError).error;
+    } catch {
+      apiError = undefined;
+    }
+
+    const apiMethod = url.hostname === 'monitoring.googleapis.com'
+      ? 'monitoring.projects.timeSeries.list'
+      : url.hostname === 'cloudbilling.googleapis.com'
+        ? 'cloudbilling.projects.getBillingInfo'
+        : 'unknown';
+    const diagnostic = {
+      api: `${url.hostname}${url.pathname}`,
+      method: apiMethod,
+      httpStatus: response.status,
+      status: safeString(apiError?.status),
+      reason: extractReason(apiError),
+      requiredIamPermission: extractPermission(apiError),
+    };
+    console.error('[Google Cloud API diagnostic]', JSON.stringify(diagnostic));
+    throw new Error(
+      `Google Cloud API request failed (${response.status} ${response.statusText}) at ${diagnostic.api}; ` +
+      `reason=${diagnostic.reason || diagnostic.status || 'unreported'}; ` +
+      `requiredIamPermission=${diagnostic.requiredIamPermission || 'not returned by API'}.`
+    );
   }
   return response.json() as Promise<T>;
 };
@@ -118,6 +185,30 @@ const verifyBillingDisabled = async (accessToken: string): Promise<boolean> => {
 };
 
 async function main(): Promise<void> {
+  if (process.argv.includes('--manual-console')) {
+    const result = calculateManualFirestoreQuotaBudget({
+      projectId: argValue('--project') || '',
+      sparkFreeConfirmed: process.argv.includes('--operator-confirmed-spark-free'),
+      currentDailyWindowConfirmed: process.argv.includes('--operator-confirmed-current-daily-window'),
+      verifiedAt: argValue('--verified-at') || '',
+      usage: {
+        reads: requiredCountArg('--reads-used'),
+        writes: requiredCountArg('--writes-used'),
+        deletes: requiredCountArg('--deletes-used'),
+      },
+      productionTrafficReserve: {
+        reads: requiredCountArg('--reserve-reads'),
+        writes: requiredCountArg('--reserve-writes'),
+        deletes: requiredCountArg('--reserve-deletes'),
+      },
+    });
+    console.log(JSON.stringify({
+      ...result,
+      note: 'Operator-confirmed console upper bounds; Cloud Monitoring and Cloud Billing APIs were not queried. Recheck before each operation and stop if the values are not conservative upper bounds or are stale.',
+    }, null, 2));
+    return;
+  }
+
   const { account } = parseFirebaseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT);
   if (!account || account.projectId !== TARGET_PROJECT_ID) {
     throw new Error('FIREBASE_SERVICE_ACCOUNT must identify the approved Firebase project.');
