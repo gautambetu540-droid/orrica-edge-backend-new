@@ -1,3 +1,4 @@
+import { getProductionWritePauseState } from '../middlewares/production-write-pause.middleware';
 import { findFirestorePublicJob } from '../repositories/firestorePublicJobDetailRepository';
 import { listFirestorePublicJobs } from '../repositories/firestorePublicJobRepository';
 import { listFirestoreSitemapJobs } from '../repositories/firestoreJobSitemapRepository';
@@ -430,6 +431,10 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     const cacheKey = `job:slug:${slug}:${scope}`;
     const cachedJob = cache.get(cacheKey) as unknown as ({ id: string } & Record<string, unknown>) | null;
     if (cachedJob) {
+      if (getProductionWritePauseState() !== 'open') {
+        sendSuccess(res, { job: cachedJob });
+        return;
+      }
       if (shouldReadFromFirestore('jobs')) {
         void incrementFirestoreJobView(cachedJob.id);
       } else {
@@ -446,7 +451,9 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
         return;
       }
       cache.set(cacheKey, formattedJob, 120);
-      void incrementFirestoreJobView(String(formattedJob.id));
+      if (getProductionWritePauseState() === 'open') {
+        void incrementFirestoreJobView(String(formattedJob.id));
+      }
       sendSuccess(res, { job: formattedJob });
       return;
     }
@@ -488,7 +495,9 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     cache.set(cacheKey, formattedJob, 120);
 
     // Asynchronous view increment (Fire and forget)
-    prisma.job.update({ where: { id: job.id }, data: { views: { increment: 1 } } }).catch(() => {});
+    if (getProductionWritePauseState() === 'open') {
+      prisma.job.update({ where: { id: job.id }, data: { views: { increment: 1 } } }).catch(() => {});
+    }
 
     sendSuccess(res, { job: formattedJob });
   } catch (err) {
