@@ -25,6 +25,8 @@
     "migrate:firestore:dry-run": "tsx src/scripts/migrate-postgres-to-firestore.ts",
     "reconcile:firestore:dry-run": "tsx src/scripts/reconcile-postgres-to-firestore.ts --dry-run",
     "reconcile:firestore:apply": "tsx src/scripts/reconcile-postgres-to-firestore.ts --apply",
+    "reconcile:firestore:amend-approved-job-conflict": "tsx src/scripts/amend-approved-job-conflict.ts",
+    "reconcile:firestore:amend-additional-approved-job-conflict": "tsx src/scripts/amend-additional-approved-job-conflict.ts",
     "verify:firestore:parity": "tsx src/scripts/verify-firestore-parity.ts",
     "quota:firestore": "tsx src/scripts/verify-firestore-spark-quota.ts",
     "test:firestore-reconciliation": "tsx src/scripts/test-firestore-reconciliation.ts",

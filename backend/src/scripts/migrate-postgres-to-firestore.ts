@@ -73,6 +73,7 @@ export interface MigrationCheckpoint {
   status: 'IN_PROGRESS' | 'COMPLETED';
   updatedAt: string;
   reconciliationPlanChecksumSha256?: string;
+  supersedesReconciliationPlanChecksumSha256?: string;
 }
 
 export interface BackfillExecutionResult {

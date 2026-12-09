@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -19,6 +20,83 @@ import {
 
 const PROJECT_ID = 'rojgarai-4df11';
 const DATABASE_ID = '(default)';
+const TEST_CHUNK_SIZE = 5;
+
+const createSyntheticResumeBackup = (backupPath: string) => {
+  const tables = Object.fromEntries(
+    PRISMA_TO_FIRESTORE_MAPPINGS.map(({ prismaModel }) => [
+      prismaModel,
+      [] as Array<Record<string, unknown>>,
+    ])
+  ) as Record<string, Array<Record<string, unknown>>>;
+
+  const cand1000Id = 'd95f5161-e769-49c6-8331-3b989a513efd';
+  const cand1001Id = 'c6ba5e5d-9f59-4504-a257-698f9c733e06';
+  const jobId = 'resume-fixture-job';
+  const sharedPhone = '+15555550100';
+  tables.job.push({ id: jobId, jobCode: 'RESUME-TEST', slug: 'resume-fixture-job' });
+  tables.candidate.push(
+    {
+      id: cand1000Id,
+      candidateCode: 'OE-CAND-1000',
+      userId: 'resume-fixture-user-1000',
+      phone: sharedPhone,
+      email: 'candidate-1000@example.test',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: cand1001Id,
+      candidateCode: 'OE-CAND-1001',
+      userId: 'resume-fixture-user-1001',
+      phone: sharedPhone,
+      email: 'candidate-1001@example.test',
+      createdAt: '2026-12-02T00:00:00.000Z',
+    }
+  );
+  tables.application.push(
+    { id: 'resume-fixture-application-1000', jobId, candidateId: cand1000Id },
+    { id: 'resume-fixture-application-1001', jobId, candidateId: cand1001Id }
+  );
+  tables.candidateActivity.push(
+    ...Array.from({ length: 12 }, (_, index) => ({
+      id: `resume-fixture-activity-1000-${index + 1}`,
+      candidateId: cand1000Id,
+    })),
+    { id: 'resume-fixture-activity-1001-1', candidateId: cand1001Id }
+  );
+  tables.candidateTimeline.push(
+    ...Array.from({ length: 4 }, (_, index) => ({
+      id: `resume-fixture-timeline-1000-${index + 1}`,
+      candidateId: cand1000Id,
+    })),
+    { id: 'resume-fixture-timeline-1001-1', candidateId: cand1001Id }
+  );
+
+  const tableCounts = Object.fromEntries(
+    Object.entries(tables).map(([model, records]) => [model, records.length])
+  );
+  const totalRows = Object.values(tableCounts).reduce((total, count) => total + count, 0);
+  const createdAt = '2026-12-03T00:00:00.000Z';
+  const checksumSha256 = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ tableCounts, tables }))
+    .digest('hex');
+  const manifest = {
+    createdAt,
+    source: 'postgresql' as const,
+    modelsCount: PRISMA_TO_FIRESTORE_MAPPINGS.length,
+    totalRows,
+    tableCounts,
+    checksumSha256,
+    tables,
+  };
+  fs.writeFileSync(backupPath, JSON.stringify(manifest), {
+    encoding: 'utf8',
+    mode: 0o600,
+    flag: 'wx',
+  });
+  return verifyBackupManifest(backupPath);
+};
 
 const clearEmulatorDatabase = async (emulatorHost: string) => {
   const url = `http://${emulatorHost}/emulator/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(
@@ -60,38 +138,29 @@ async function runEmulatorResumeTests() {
   const db = getFirestore(app);
   db.settings({ ignoreUndefinedProperties: true });
 
-  const realBackupDir = path.resolve(process.cwd(), 'backups');
-  const latestBackupName = fs.existsSync(realBackupDir)
-    ? fs
-        .readdirSync(realBackupDir)
-        .filter((f) => /^pg-backup-.*\.json$/.test(f))
-        .sort()
-        .pop()
-    : undefined;
-
-  if (!latestBackupName) {
-    throw new Error('Verified pg-backup-*.json file not found in backups/ for resume test.');
-  }
-
-  const backupRelPath = path.join('backups', latestBackupName);
-  const { manifest, computedChecksumSha256 } = verifyBackupManifest(backupRelPath);
+  const testWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'orrica-firestore-resume-'));
+  const backupPath = path.join(testWorkspace, 'synthetic-postgres-backup.json');
+  const { manifest, computedChecksumSha256 } = createSyntheticResumeBackup(backupPath);
   const plan = analyzeAndPlanMigration(manifest.tables, 'backup-file', 'DRY-RUN', {
     backupChecksumSha256: computedChecksumSha256,
     lockTimestamp: manifest.createdAt,
   });
 
-  // Identify the colliding phone lock for OE-CAND-1000 & OE-CAND-1001 without printing PII
   const cand1000Id = 'd95f5161-e769-49c6-8331-3b989a513efd';
   const cand1001Id = 'c6ba5e5d-9f59-4504-a257-698f9c733e06';
   const cand1000Raw = (manifest.tables.candidate || []).find((c) => c.id === cand1000Id);
   const cand1001Raw = (manifest.tables.candidate || []).find((c) => c.id === cand1001Id);
-  assert.ok(cand1000Raw && cand1001Raw, 'Expected OE-CAND-1000 and OE-CAND-1001 in verified backup');
+  assert.ok(cand1000Raw && cand1001Raw, 'Synthetic verified backup must include both resume candidates');
+  assert.equal(plan.candidateMaxSeq, 1001);
   const normPhone = String(cand1000Raw.phone || '').trim().toLowerCase().replace(/\//g, '_');
   const phoneLockId = `candidates__phone__${normPhone}`;
+  assert.deepEqual(plan.summary.integrityWarnings, [
+    `Duplicate unique lock key detected: ${phoneLockId} (existing vs docId=${cand1001Id})`,
+  ]);
 
-  const cpFresh = path.resolve(realBackupDir, `.test-checkpoint-fresh-${process.pid}.json`);
-  const cpResume = path.resolve(realBackupDir, `.test-checkpoint-resume-${process.pid}.json`);
-  const tamperedBackupPath = path.resolve(realBackupDir, `.test-tampered-backup-${process.pid}.json`);
+  const cpFresh = path.join(testWorkspace, 'checkpoint-fresh.json');
+  const cpResume = path.join(testWorkspace, 'checkpoint-resume.json');
+  const tamperedBackupPath = path.join(testWorkspace, 'tampered-backup.json');
 
   console.log('\n==============================================================');
   console.log(`🧪 TESTING CRASH-SAFE --resume ON FIRESTORE EMULATOR (${emulatorHost})`);
@@ -102,16 +171,16 @@ async function runEmulatorResumeTests() {
     // 1. UNINTERRUPTED RUN (Baseline Reference)
     // ------------------------------------------------------------------
     await clearEmulatorDatabase(emulatorHost);
-    if (fs.existsSync(cpFresh)) fs.unlinkSync(cpFresh);
 
     const freshRes = await runPostgresToFirestoreMigration({
       apply: true,
       applyAllowed: true,
       fresh: true,
-      fromBackupPath: backupRelPath,
+      fromBackupPath: backupPath,
       checkpointPath: cpFresh,
       projectIdOverride: PROJECT_ID,
       databaseId: DATABASE_ID,
+      chunkSize: TEST_CHUNK_SIZE,
       dbOverride: db,
     });
 
@@ -130,7 +199,6 @@ async function runEmulatorResumeTests() {
     // 2. INTERRUPTED RUN: Crash AFTER Batch #5 Firestore commit, BEFORE local checkpoint save
     // ------------------------------------------------------------------
     await clearEmulatorDatabase(emulatorHost);
-    if (fs.existsSync(cpResume)) fs.unlinkSync(cpResume);
 
     await assert.rejects(
       async () => {
@@ -138,10 +206,11 @@ async function runEmulatorResumeTests() {
           apply: true,
           applyAllowed: true,
           fresh: true,
-          fromBackupPath: backupRelPath,
+          fromBackupPath: backupPath,
           checkpointPath: cpResume,
           projectIdOverride: PROJECT_ID,
           databaseId: DATABASE_ID,
+          chunkSize: TEST_CHUNK_SIZE,
           dbOverride: db,
           onAfterBatchCommitBeforeCheckpoint: (batchIndex) => {
             if (batchIndex === 5) {
@@ -232,6 +301,7 @@ async function runEmulatorResumeTests() {
           checkpointPath: cpResume,
           projectIdOverride: PROJECT_ID,
           databaseId: DATABASE_ID,
+          chunkSize: TEST_CHUNK_SIZE,
           dbOverride: db,
         }),
       /checksum mismatch/i
@@ -256,10 +326,11 @@ async function runEmulatorResumeTests() {
           apply: true,
           applyAllowed: true,
           resume: true,
-          fromBackupPath: backupRelPath,
+          fromBackupPath: backupPath,
           checkpointPath: cpResume,
           projectIdOverride: PROJECT_ID,
           databaseId: DATABASE_ID,
+          chunkSize: TEST_CHUNK_SIZE,
           dbOverride: db,
           onAfterCounterWriteBeforeCheckpoint: () => {
             throw new Error('SIMULATED_CRASH_BEFORE_COUNTER_CHECKPOINT');
@@ -278,10 +349,11 @@ async function runEmulatorResumeTests() {
       apply: true,
       applyAllowed: true,
       resume: true,
-      fromBackupPath: backupRelPath,
+      fromBackupPath: backupPath,
       checkpointPath: cpResume,
       projectIdOverride: PROJECT_ID,
       databaseId: DATABASE_ID,
+      chunkSize: TEST_CHUNK_SIZE,
       dbOverride: db,
     });
 
@@ -362,9 +434,7 @@ async function runEmulatorResumeTests() {
     console.log('\n🎉 ALL FIRESTORE EMULATOR CRASH-SAFE RESUME & CONSISTENCY TESTS PASSED!\n');
   } finally {
     await clearEmulatorDatabase(emulatorHost).catch(() => undefined);
-    for (const p of [cpFresh, cpResume, tamperedBackupPath]) {
-      if (fs.existsSync(p)) fs.unlinkSync(p);
-    }
+    fs.rmSync(testWorkspace, { recursive: true, force: true });
     await deleteApp(app).catch(() => undefined);
   }
 }
