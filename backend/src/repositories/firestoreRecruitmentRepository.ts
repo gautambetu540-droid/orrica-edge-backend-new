@@ -1,3 +1,4 @@
+import { prepareResumePatch, type ResumeDraft } from '../services/resumeMetadata';
 import { randomUUID } from 'node:crypto';
 import { requireFirestoreDb } from '../config/firebase';
 import { FIRESTORE_COLLECTIONS, buildUniqueLockKeys } from '../migration/firestoreSchema';
@@ -377,6 +378,7 @@ export async function submitFirestoreJobApplication(params: {
   notice: string | null;
   experience: number;
   uploadUrl: string | null;
+  resumeDraft?: ResumeDraft | null;
   atsMatch: { score: number; matchReason: string; missingSkills: string[] };
 }): Promise<{ candidate: Record<string, any>; application: Record<string, any> }> {
   const db = requireFirestoreDb();
@@ -496,10 +498,11 @@ export async function submitFirestoreJobApplication(params: {
       savedCandidate = await updateFirestoreModelDoc(
         'candidate',
         candidateId,
-        {
+        (previous) => ({
           ...commonCandidateFields,
-          ...(params.uploadUrl ? { resumeUrl: params.uploadUrl } : {}),
-        },
+          ...(params.resumeDraft ? prepareResumePatch({ ...previous, id: candidateId }, params.resumeDraft, false)
+            : params.uploadUrl ? { resumeUrl: params.uploadUrl } : {}),
+        }),
         {
           db,
           tx,
@@ -514,6 +517,7 @@ export async function submitFirestoreJobApplication(params: {
           candidateCode: generatedCandidateCode,
           email: normalizedEmail,
           resumeUrl: params.uploadUrl || '',
+          ...(params.resumeDraft ? prepareResumePatch({ id: candidateId }, params.resumeDraft, false) : {}),
           status: 'Submitted',
           isArchived: false,
           ...commonCandidateFields,

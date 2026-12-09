@@ -10,13 +10,13 @@ import {
   getUniversalFormSubmissions,
 } from '../controllers/universal-form.controller';
 import { authenticateJwt, requireRoles } from '../middlewares/auth.middleware';
-import { uploadResume } from '../middlewares/upload.middleware';
+import { resumeSubmissionLimit, uploadResume } from '../middlewares/upload.middleware';
 
 const router = Router();
 
 // Public candidate-facing endpoints. Keep these above /:id routes.
 router.get('/public/:slug', getPublicUniversalForm);
-router.post('/public/:slug/submit', uploadResume.single('resume'), submitPublicUniversalForm);
+router.post('/public/:slug/submit', resumeSubmissionLimit, uploadResume.single('resume'), submitPublicUniversalForm);
 
 // Universal form management and candidate submissions contain sensitive data.
 router.get('/', authenticateJwt, requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'), getUniversalForms);

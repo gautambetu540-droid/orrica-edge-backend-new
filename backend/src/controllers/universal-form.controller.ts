@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
-import { uploadResumeFile } from '../services/storage.service';
+import { attachPostgresResume, driveUploadsEnabled, finalizeSubmittedResume, findResumeOwner, settleFailedResume, stageResume } from '../services/resumeBank';
+import type { ResumeDraft } from '../services/resumeMetadata';
 import { sendSuccess, sendError } from '../utils/response';
 import { createNotification, createNotifications } from '../services/notification.service';
 import { generateCandidateCode, generateApplicationCode } from '../utils/codeGenerators';
@@ -481,6 +482,9 @@ export const getPublicUniversalForm = async (req: Request, res: Response, next: 
 };
 
 export const submitPublicUniversalForm = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  let resumeDraft: ResumeDraft | null = null;
+  let resumeEmail = '';
+  let resumePhone = '';
   try {
     const slug = normalizeSlug(req.params.slug);
 
@@ -598,9 +602,11 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
       }
     }
 
-    const uploadResult = req.file
-      ? await uploadResumeFile(req.file, fullName)
-      : null;
+    resumeEmail = email;
+    resumePhone = phoneDigits;
+    const previousResume = req.file && driveUploadsEnabled() ? await findResumeOwner(resumeEmail, resumePhone) : null;
+    const { legacy: uploadResult, draft } = await stageResume(req.file, fullName, Boolean(previousResume?.resumeUrl), body.resumeConsent);
+    resumeDraft = draft;
 
     const totalExp = parseOptionalNumber(body.totalExperience ?? body.experienceYears) ?? 0;
     const relExp = parseOptionalNumber(body.relevantExperience) ?? 0;
@@ -651,6 +657,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
           recruiter,
           targetJob,
           uploadResult,
+          resumeDraft,
           body,
           rawJobId,
           jobNotice,
@@ -669,6 +676,10 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
               });
 
           const existing = existingByEmail || existingByPhone;
+          // A public referral is attribution, not permission to take over an existing candidate.
+          const applicationRecruiterId = existing
+            ? existing.ownerRecruiterId || existing.sourcingRecruiterId || null
+            : recruiter?.id || null;
 
           let candidate;
           if (existing) {
@@ -678,13 +689,6 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
                 ...candidateData,
                 email: existing.email,
                 resumeUrl: uploadResult?.fileUrl || existing.resumeUrl,
-                ...(recruiter
-                  ? {
-                      ownerRecruiterId: recruiter.id,
-                      createdById: existing.createdById || recruiter.id,
-                      sourcingRecruiterId: existing.sourcingRecruiterId || recruiter.id,
-                    }
-                  : {}),
               },
             });
           } else {
@@ -703,6 +707,8 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
               },
             });
           }
+
+          candidate = await attachPostgresResume(tx, candidate, resumeDraft, false);
 
           let application = null;
           const isJobActive = targetJob && String(targetJob.status).toUpperCase() === 'PUBLISHED';
@@ -725,7 +731,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
                   applicationCode: appCode,
                   candidateId: candidate.id,
                   jobId: targetJob.id,
-                  recruiterId: recruiter?.id || null,
+                  recruiterId: applicationRecruiterId,
                   stage: 'APPLIED',
                   status: 'Submitted',
                   timeline: [{
@@ -770,7 +776,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
                 jobId: targetJob?.id || rawJobId || null,
                 jobTitle: targetJob?.title || body.jobTitle || body.targetJobTitle || null,
                 jobNotice: jobNotice || null,
-                resumeFileName: uploadResult?.key || req.file?.originalname || null,
+                resumeFileName: req.file?.originalname || null,
               },
               resumeUrl: uploadResult?.fileUrl || null,
               resumeFileName: req.file?.originalname || null,
@@ -780,38 +786,8 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
           return { candidate, submission, application, activity };
         });
 
-    // 5. Post-Submission Notification (Safe)
-    try {
-      const adminUserIds = useFirestore
-        ? await listFirestoreActiveAdminUserIds()
-        : (
-            await prisma.user.findMany({
-              where: {
-                role: { in: ['ADMIN', 'SUPER_ADMIN'] },
-                isActive: true,
-              },
-              select: { id: true },
-            })
-          ).map((a) => a.id);
-
-      const userIdsToNotify = new Set<string>();
-      adminUserIds.forEach((uid) => userIdsToNotify.add(uid));
-      if (recruiter?.id) userIdsToNotify.add(recruiter.id);
-
-      if (userIdsToNotify.size > 0) {
-        await createNotifications(
-          Array.from(userIdsToNotify).map((uid) => ({
-            userId: uid,
-            title: 'New Candidate Registration',
-            message: `${result.candidate.fullName} submitted their profile via ${form.name || form.slug}${targetJob ? ` for "${targetJob.title}"` : ''}.`,
-            type: 'CANDIDATE_REGISTERED',
-            link: `/admin/candidates?id=${result.candidate.id}`,
-          }))
-        );
-      }
-    } catch (notifErr: any) {
-      console.warn('[UNIVERSAL FORM NOTIFICATION ERROR]:', notifErr.message);
-    }
+    await finalizeSubmittedResume(req, resumeDraft, result.candidate);
+    resumeDraft = null;
 
     sendSuccess(
       res,
@@ -838,6 +814,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
       201
     );
   } catch (err: any) {
+    await settleFailedResume(resumeDraft, async () => (await findResumeOwner(resumeEmail, resumePhone))?.resumeStorage);
     if (err?.code === 'P2002') {
       sendError(res, 'A candidate with these details already exists. Please verify your email and phone number.', 409);
       return;

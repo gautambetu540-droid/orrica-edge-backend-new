@@ -130,7 +130,7 @@ export const errorHandler = (
 
   // 3. Multer Upload Errors
   if (err.name === 'MulterError') {
-    res.status(400).json({
+    res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
       success: false,
       message: `File upload error: ${err.message}`,
       error: {

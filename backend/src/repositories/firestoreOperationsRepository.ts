@@ -1,3 +1,4 @@
+import { prepareResumePatch, type ResumeDraft } from '../services/resumeMetadata';
 import { randomUUID } from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { requireFirestoreDb } from '../config/firebase';
@@ -665,6 +666,7 @@ export async function submitFirestorePublicUniversalFormAtomic(params: {
   recruiter: Record<string, any> | null;
   targetJob: { id: string; title: string; status: string } | null;
   uploadResult: { fileUrl: string; key?: string } | null;
+  resumeDraft?: ResumeDraft | null;
   body: Record<string, any>;
   rawJobId: string;
   jobNotice: string | null;
@@ -728,28 +730,25 @@ export async function submitFirestorePublicUniversalFormAtomic(params: {
       candidate = await updateFirestoreModelDoc(
         'candidate',
         String(existing.id),
-        {
+        (previous) => ({
           ...params.candidateData,
           email: existing.email,
-          resumeUrl: params.uploadResult?.fileUrl || existing.resumeUrl || '',
-          ...(params.recruiter
-            ? {
-                ownerRecruiterId: params.recruiter.id,
-                createdById: existing.createdById || params.recruiter.id,
-                sourcingRecruiterId: existing.sourcingRecruiterId || params.recruiter.id,
-              }
-            : {}),
-        },
+          ...(params.resumeDraft
+            ? prepareResumePatch({ ...previous, id: String(existing.id) }, params.resumeDraft, false)
+            : params.uploadResult ? { resumeUrl: params.uploadResult.fileUrl } : {}),
+        }),
         { db, tx, skipUniqueFields: ['email', 'phone', 'candidateCode'] }
       );
     } else {
+      const candidateId = randomUUID();
       candidate = await createFirestoreModelDoc(
         'candidate',
         {
-          id: randomUUID(),
+          id: candidateId,
           candidateCode,
           email: params.email,
           resumeUrl: params.uploadResult?.fileUrl || '',
+          ...(params.resumeDraft ? prepareResumePatch({ id: candidateId }, params.resumeDraft, false) : {}),
           ...params.candidateData,
           ownerRecruiterId: params.recruiter?.id || null,
           createdById: params.recruiter?.id || null,
@@ -763,6 +762,7 @@ export async function submitFirestorePublicUniversalFormAtomic(params: {
 
     let application: Record<string, any> | null = existingApplication;
     if (isJobActive && params.targetJob && !existingApplication && appCode) {
+      const applicationRecruiterId = candidate.ownerRecruiterId || candidate.sourcingRecruiterId || null;
       application = await createFirestoreModelDoc(
         'application',
         {
@@ -770,7 +770,7 @@ export async function submitFirestorePublicUniversalFormAtomic(params: {
           applicationCode: appCode,
           candidateId: candidate.id,
           jobId: params.targetJob.id,
-          recruiterId: params.recruiter?.id || null,
+          recruiterId: applicationRecruiterId,
           stage: 'APPLIED',
           status: 'Submitted',
           appliedDate: nowIso,

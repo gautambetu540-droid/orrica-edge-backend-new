@@ -32,6 +32,9 @@
     "test:firestore-reconciliation": "tsx src/scripts/test-firestore-reconciliation.ts",
     "test:production-write-pause": "tsx src/scripts/test-production-write-pause.ts",
     "test:firestore-resume": "tsx src/scripts/test-firestore-resume.ts",
+    "test:resume-drive": "tsx src/scripts/test-drive-resume-bank.ts",
+    "test:resume-firestore": "tsx src/scripts/test-resume-firestore-emulator.ts",
+    "smoke:resume-drive": "tsx src/scripts/smoke-drive-resume-bank.ts",
     "seed:subadmin": "tsx src/scripts/seed-subadmin.ts",
     "test:email": "tsx src/scripts/test-email.ts",
     "test:firebase": "tsx src/scripts/test-firebase-connection.ts",
@@ -58,6 +61,7 @@
     "resend": "^4.0.1",
     "swagger-ui-express": "^5.0.1",
     "xlsx": "^0.18.5",
+    "yauzl": "3.4.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {
@@ -70,6 +74,7 @@
     "@types/node": "^22.10.1",
     "@types/qrcode": "^1.5.5",
     "@types/swagger-ui-express": "^4.1.7",
+    "@types/yauzl": "3.4.0",
     "prisma": "^5.22.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"

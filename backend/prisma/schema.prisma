@@ -329,6 +329,7 @@ model Candidate {
   skills              String[]            @default([])
   languages           String[]            @default(["English", "Hindi"])
   resumeUrl           String              @default("")
+  resumeStorage       Json?
   resumeText          String?             @db.Text
   source              String              @default("Website Direct")
   tags                String[]            @default([])
@@ -408,6 +409,13 @@ model Candidate {
   @@index([ownerRecruiterId, lastCallAt])
   @@index([createdById])
   @@map("candidates")
+}
+
+model ResumeDriveFolder {
+  key    String @id
+  fileId String
+
+  @@map("resume_drive_folders")
 }
 
 model CandidateActivity {

@@ -1,4 +1,6 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
+import rateLimit from 'express-rate-limit';
+import { candidateResumeInfo, replaceCandidateResume, serveCandidateResume } from '../controllers/resume.controller';
 import {
   getCandidates,
   createCandidate,
@@ -26,7 +28,7 @@ import {
   restoreCandidate,
   getArchivedCandidatesCount,
 } from '../controllers/candidate.controller';
-import { uploadResume, uploadSpreadsheet } from '../middlewares/upload.middleware';
+import { resumeSubmissionLimit, uploadResume, uploadSpreadsheet } from '../middlewares/upload.middleware';
 import {
   authenticateJwt,
   requireRoles,
@@ -42,6 +44,20 @@ import {
 
 const router = Router();
 
+const resumeRoles = requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER', 'CANDIDATE');
+const resumeReadLimit = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: 'draft-7', legacyHeaders: false });
+const resumeWriteLimit = rateLimit({ windowMs: 60_000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false });
+const recruiterResumePermission = requireRecruiterPermission('candidates');
+const resumePermissions: RequestHandler[] = [
+  resumeRoles, requirePermission('candidates'),
+  (req, res, next) => req.user?.role === 'CANDIDATE' ? next() : recruiterResumePermission(req, res, next),
+];
+
+router.get('/:id/resume', authenticateJwt, resumeReadLimit, ...resumePermissions, candidateResumeInfo);
+router.get('/:id/resume/preview', authenticateJwt, resumeReadLimit, ...resumePermissions, serveCandidateResume(true));
+router.get('/:id/resume/download', authenticateJwt, resumeReadLimit, ...resumePermissions, serveCandidateResume(false));
+router.post('/:id/resume', authenticateJwt, resumeWriteLimit, ...resumePermissions, uploadResume.single('resume'), replaceCandidateResume);
+
 // Duplicate Candidate Check API
 router.post(
   '/check-duplicate',
@@ -56,6 +72,7 @@ router.post(
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
+  resumeSubmissionLimit,
   uploadResume.single('resume'),
   recruiterSubmitCandidate
 );

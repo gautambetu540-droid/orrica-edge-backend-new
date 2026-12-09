@@ -1,3 +1,4 @@
+import { prepareResumePatch, type ResumeDraft } from '../services/resumeMetadata';
 import { randomUUID } from 'node:crypto';
 import type { Request } from 'express';
 import { requireFirestoreDb } from '../config/firebase';
@@ -317,14 +318,22 @@ export async function hydrateFirestoreCandidate(
 
 export async function canUserAccessFirestoreCandidate(
   req: Request,
-  candidateIdentifier: string
+  candidateIdentifier: string,
+  loadedCandidate?: Record<string, any>
 ): Promise<boolean> {
   const user = req.user;
   if (!user) return false;
   if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') return true;
 
-  const candidate = await findFirestoreCandidateBasicByIdentifier(candidateIdentifier);
+  const candidate = loadedCandidate || await findFirestoreCandidateBasicByIdentifier(candidateIdentifier);
   if (!candidate) return false;
+  if ((user.role === 'RECRUITER' || user.role === 'FREELANCE_RECRUITER') &&
+    (candidate.ownerRecruiterId === user.userId ||
+      candidate.sourcingRecruiterId === user.userId ||
+      candidate.createdById === user.userId ||
+      (Array.isArray(candidate.assignedRecruiterIds) && candidate.assignedRecruiterIds.includes(user.userId)))) {
+    return true;
+  }
 
   const db = requireFirestoreDb();
   const [allUsers, appsSnap] = await Promise.all([
@@ -1549,6 +1558,7 @@ export async function recruiterSubmitFirestoreCandidateAtomic(params: {
   recruiterRemarks: string;
   feedback?: string;
   uploadedUrl: string | null;
+  resumeDraft?: ResumeDraft | null;
   actorRole?: string;
 }): Promise<{ candidate: Record<string, any>; application: Record<string, any> }> {
   const db = requireFirestoreDb();
@@ -1560,24 +1570,26 @@ export async function recruiterSubmitFirestoreCandidateAtomic(params: {
 
   const res = await runFirestoreTransaction(async (tx) => {
     let candidate: Record<string, any>;
-    if (params.existingCandidate) {
-      const existingTags = Array.isArray(params.existingCandidate.tags)
-        ? [...params.existingCandidate.tags]
+    const existingCandidate = params.existingCandidate;
+    if (existingCandidate) {
+      const existingTags = Array.isArray(existingCandidate.tags)
+        ? [...existingCandidate.tags]
         : [];
       if (!existingTags.includes('Recruiter Submission')) {
         existingTags.push('Recruiter Submission');
       }
       candidate = await updateFirestoreModelDoc(
         'candidate',
-        String(params.existingCandidate.id),
-        {
+        String(existingCandidate.id),
+        (previous) => ({
           ...params.candidatePayload,
+          ...(params.resumeDraft ? prepareResumePatch({ ...previous, id: String(existingCandidate.id) }, params.resumeDraft, true) : {}),
           tags: existingTags,
-          teamLeaderId: params.existingCandidate.teamLeaderId || params.teamLeaderId,
+          teamLeaderId: existingCandidate.teamLeaderId || params.teamLeaderId,
           sourcingRecruiterId:
-            params.existingCandidate.sourcingRecruiterId || params.recruiter.id,
-          createdById: params.existingCandidate.ownerRecruiterId || params.recruiter.id,
-        },
+            existingCandidate.sourcingRecruiterId || params.recruiter.id,
+          createdById: existingCandidate.ownerRecruiterId || params.recruiter.id,
+        }),
         {
           db,
           tx,
@@ -1585,13 +1597,15 @@ export async function recruiterSubmitFirestoreCandidateAtomic(params: {
         }
       );
     } else {
+      const candidateId = randomUUID();
       candidate = await createFirestoreModelDoc(
         'candidate',
         {
-          id: randomUUID(),
+          id: candidateId,
           candidateCode: newCandCode,
           isArchived: false,
           ...params.candidatePayload,
+          ...(params.resumeDraft ? prepareResumePatch({ id: candidateId }, params.resumeDraft, true) : {}),
         },
         { db, tx, skipUniqueFields: ['phone'] }
       );

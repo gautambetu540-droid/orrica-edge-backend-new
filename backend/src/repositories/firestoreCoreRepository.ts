@@ -360,7 +360,7 @@ export async function createFirestoreModelDoc<T extends Record<string, any> = Re
 export async function updateFirestoreModelDoc<T extends Record<string, any> = Record<string, any>>(
   prismaModel: string,
   id: string,
-  patch: Record<string, any>,
+  update: Record<string, any> | ((previous: Record<string, any>) => Record<string, any>),
   options?: {
     db?: Firestore;
     tx?: Transaction;
@@ -393,6 +393,7 @@ export async function updateFirestoreModelDoc<T extends Record<string, any> = Re
       }
     }
 
+    const patch = typeof update === 'function' ? update({ ...previous, id: safeId }) : update;
     const nowIso = new Date().toISOString();
     const mergedRaw: Record<string, any> = {
       ...previous,
