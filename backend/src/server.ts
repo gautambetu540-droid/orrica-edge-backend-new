@@ -48,6 +48,8 @@ import publicFormRoutes from './routes/publicForm.routes';
 import swaggerRouter from './swagger/swagger';
 
 const app = express();
+// Resume storage records are server-side fields, including in nested candidate responses.
+app.set('json replacer', (key: string, value: unknown) => key === 'resumeStorage' ? undefined : value);
 
 // Render runs the service behind a reverse proxy and forwards the client IP.
 // Trust the first proxy hop so express-rate-limit can safely use X-Forwarded-For.
@@ -82,7 +84,7 @@ app.use(
       'Idempotency-Key',
       'idempotency-key',
     ],
-    exposedHeaders: ['Authorization'],
+    exposedHeaders: ['Authorization', 'Content-Disposition'],
   })
 );
 
@@ -113,8 +115,10 @@ app.use(productionWritePauseMiddleware);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Static file serving for uploaded resumes
-app.use('/uploads', express.static(path.resolve(config.upload.dir)));
+// Retain existing links until the coordinated resume rollout. The resume API serves legacy files privately.
+if (process.env.RESUME_STORAGE_PROVIDER !== 'google-drive' && process.env.RESUME_SECURE_LEGACY !== 'true') {
+  app.use('/uploads', express.static(path.resolve(config.upload.dir)));
+}
 
 // Request timeout middleware (30s)
 app.use((req, res, next) => {

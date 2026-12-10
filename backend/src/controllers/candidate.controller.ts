@@ -5,9 +5,10 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
-import { logAudit } from '../services/audit.service';
 import { createNotification } from '../services/notification.service';
-import { uploadResumeFile } from '../services/storage.service';
+import { logAudit } from '../services/audit.service';
+import { attachPostgresResume, driveUploadsEnabled, finalizeSubmittedResume, findResumeOwner, settleFailedResume, stageResume, trashDeletedCandidateResumes } from '../services/resumeBank';
+import type { ResumeDraft } from '../services/resumeMetadata';
 import { generateCandidateCode, generateCandidateCodesBatch, generateApplicationCode } from '../utils/codeGenerators';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { sendDynamicEmail } from '../services/email.service';
@@ -303,9 +304,9 @@ const buildDateFilter = (from?: Date, to?: Date) => {
 // Admin gets the complete candidate database.
 // Team Leader sees all candidates in their pod.
 // Recruiters see only their owned, sourced, created, or assigned candidates.
-export const canAccessCandidate = async (req: Request, candidateIdentifier: string): Promise<boolean> => {
+export const canAccessCandidate = async (req: Request, candidateIdentifier: string, loadedCandidate?: Record<string, any>): Promise<boolean> => {
   if (shouldReadFromFirestore('candidates')) {
-    return canUserAccessFirestoreCandidate(req, candidateIdentifier);
+    return canUserAccessFirestoreCandidate(req, candidateIdentifier, loadedCandidate);
   }
 
   const user = req.user;
@@ -1207,8 +1208,16 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
   }
 };
 export const createCandidate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  let staged: Awaited<ReturnType<typeof stageResume>> | undefined;
+  let resumeEmail = '';
   try {
-    const data = createCandidateSchema.parse(req.body);
+    let payload: unknown = req.body;
+    if (req.is('multipart/form-data')) {
+      const parsed = z.string().max(32 * 1024).parse(req.body.candidate);
+      try { payload = JSON.parse(parsed); }
+      catch { sendError(res, 'Invalid candidate details.', 400); return; }
+    }
+    const data = createCandidateSchema.parse(payload);
     const userRole = req.user?.role;
     const currentUserId = req.user?.userId;
 
@@ -1301,6 +1310,9 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
     const currSal = data.currentSalary ?? data.currentCtc ?? null;
     const expSal = data.expectedSalary ?? data.expectedCtc ?? null;
     const candidateNotes = data.notes || data.recruiterRemarks || null;
+    resumeEmail = cleanEmail;
+    staged = await stageResume(req.file, candidateName, false, req.body.resumeConsent, { uploadedBy: currentUserId });
+    const { legacy, draft } = staged;
 
     const candidatePayload = {
       name: candidateName,
@@ -1329,7 +1341,7 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
       expectedCtc: expSal,
       skills: data.skills,
       languages: data.languages,
-      resumeUrl: data.resumeUrl || '',
+      resumeUrl: legacy?.fileUrl || data.resumeUrl || '',
       source: data.source || (userRole === 'RECRUITER' ? 'Recruiter Added' : 'Admin Created'),
       tags: data.tags,
       notes: candidateNotes,
@@ -1356,6 +1368,7 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
     const candidate: any = useFirestore
       ? await createFirestoreCandidateAtomic({
           candidatePayload,
+          resumeDraft: draft,
           targetJob: targetJob
             ? { id: targetJob.id, jobCode: targetJob.jobCode, title: targetJob.title }
             : null,
@@ -1378,10 +1391,11 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
             },
           });
 
+          let savedResume = draft;
           // If target job was passed, link Application atomically
           if (targetJob) {
             const appCode = await generateApplicationCode(tx);
-            await tx.application.create({
+            const application = await tx.application.create({
               data: {
                 applicationCode: appCode,
                 jobId: targetJob.id,
@@ -1401,6 +1415,7 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
                 ],
               },
             });
+            if (draft) savedResume = { ...draft, applicationId: application.id };
           }
 
           // 1.D Audit Timeline record
@@ -1433,9 +1448,11 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
             });
           }
 
-          return created;
+          return attachPostgresResume(tx, created, savedResume, true);
         });
 
+    await finalizeSubmittedResume(req, draft, candidate);
+    staged = undefined;
     let assignedName = 'Unassigned';
     if (candidate.ownerRecruiterId) {
       const rec = useFirestore
@@ -1488,6 +1505,7 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
 
     sendSuccess(res, { candidate: maskCandidateForRole(fullCandidate || candidate, req.user?.role) }, 'Candidate created successfully', 201);
   } catch (err) {
+    await settleFailedResume(staged?.draft ?? null, async () => (await findResumeOwner(resumeEmail))?.resumeStorage);
     next(err);
   }
 };
@@ -1912,7 +1930,7 @@ export const deleteCandidate = async (req: Request, res: Response, next: NextFun
               { candidateCode: identifier },
             ],
           },
-          select: { id: true, candidateCode: true, fullName: true, email: true },
+          select: { id: true, candidateCode: true, fullName: true, email: true, resumeStorage: true },
         });
     if (!existing || !(await canAccessCandidate(req, identifier))) {
       sendError(res, 'Candidate not found', 404);
@@ -1925,13 +1943,15 @@ export const deleteCandidate = async (req: Request, res: Response, next: NextFun
       await prisma.candidate.delete({ where: { id: existing.id } });
     }
 
+    await trashDeletedCandidateResumes(existing);
+    const { resumeStorage: _privateResume, ...auditCandidate } = existing;
     await logAudit({
       req,
       action: 'DELETE_CANDIDATE',
       module: 'CANDIDATES',
       entity: 'Candidate',
       entityId: existing.id,
-      oldValue: existing,
+      oldValue: auditCandidate,
       newValue: null,
     });
 
@@ -2682,6 +2702,9 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
 
 
 export const recruiterSubmitCandidate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  let resumeDraft: ResumeDraft | null = null;
+  let resumeEmail = '';
+  let resumePhone = '';
   try {
     const userId = req.user?.userId;
     const allowedRoles = ['RECRUITER', 'FREELANCE_RECRUITER', 'TEAM_LEADER', 'ADMIN', 'SUPER_ADMIN'];
@@ -2812,7 +2835,21 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
       }
     }
 
-    const uploaded = req.file ? await uploadResumeFile(req.file, fullName) : null;
+    resumeEmail = email;
+    resumePhone = phone;
+    const useDrive = Boolean(req.file && driveUploadsEnabled());
+    const canReplaceResume = useDrive && existingCandidate ? await canAccessCandidate(req, existingCandidate.id) : true;
+    if (useDrive && !canReplaceResume) {
+      sendError(res, 'Candidate not found.', 404);
+      return;
+    }
+    const { legacy: uploaded, draft } = await stageResume(req.file, fullName, Boolean(existingCandidate), body.resumeConsent, { uploadedBy: userId });
+    resumeDraft = draft;
+    if (draft && existingCandidate && !await canAccessCandidate(req, existingCandidate.id)) {
+      await settleFailedResume(draft, async () => (await findResumeOwner(resumeEmail, resumePhone))?.resumeStorage);
+      sendError(res, 'Candidate not found.', 404);
+      return;
+    }
     const teamLeaderId = recruiter.teamLeaderId || (req.user?.role === 'TEAM_LEADER' ? recruiter.id : null);
 
     let fullExistingForUpdate: any = hydratedExistingCandidate;
@@ -2864,6 +2901,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
           recruiterRemarks,
           feedback,
           uploadedUrl: uploaded?.fileUrl || null,
+          resumeDraft,
           actorRole: req.user?.role,
         })
       : await prisma.$transaction(async (tx) => {
@@ -3001,8 +3039,12 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
         },
       });
 
-      return { candidate, application };
+      const withResume = await attachPostgresResume(tx, candidate, resumeDraft ? { ...resumeDraft, applicationId: application.id } : null, true);
+      return { candidate: withResume, application };
     });
+
+    await finalizeSubmittedResume(req, resumeDraft, { id: result.candidate.id, resumeStorage: result.candidate.resumeStorage });
+    resumeDraft = null;
 
     await createNotification({
       userId: recruiter.id,
@@ -3021,6 +3063,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
         link: '/team-leader/pending-approvals',
       });
     }
+
 
     await logAudit({
       req,
@@ -3054,6 +3097,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
         : 'Candidate submitted successfully.'
     );
   } catch (err) {
+    await settleFailedResume(resumeDraft, async () => (await findResumeOwner(resumeEmail, resumePhone))?.resumeStorage);
     next(err);
   }
 };

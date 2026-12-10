@@ -10,15 +10,20 @@ export const errorHandler = (
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   next: NextFunction
 ): void => {
-  // Never log sensitive authorization headers or secret payloads
-  console.error('[API ERROR]', {
-    path: req.originalUrl,
-    method: req.method,
-    name: err?.name,
-    code: err?.code,
-    message: err?.message,
-    stack: err?.stack,
-  });
+  const handlesResume = Boolean(req.file) || typeof req.route?.path === 'string' && req.route.path.includes('/resume');
+  if (handlesResume) {
+    // Resume failures can carry provider request details, file names or candidate information.
+    if (!(err?.statusCode < 500)) console.warn('[RESUME] Request failed');
+  } else {
+    console.error('[API ERROR]', {
+      path: req.originalUrl,
+      method: req.method,
+      name: err?.name,
+      code: err?.code,
+      message: err?.message,
+      stack: err?.stack,
+    });
+  }
 
   // 1. Zod Validation Errors
   if (err instanceof ZodError) {
@@ -77,7 +82,8 @@ export const errorHandler = (
 
   // 2. Prisma Known Request Errors
   if (err instanceof Prisma.PrismaClientValidationError) {
-    const cleanMsg = (err.message || 'Payload validation failed').split('\n').filter(Boolean).pop() || 'Invalid data payload';
+    const cleanMsg = handlesResume ? 'Unable to save resume information.' :
+      (err.message || 'Payload validation failed').split('\n').filter(Boolean).pop() || 'Invalid data payload';
     res.status(400).json({
       success: false,
       message: `Database validation failed: ${cleanMsg.trim()}`,
@@ -130,7 +136,7 @@ export const errorHandler = (
 
   // 3. Multer Upload Errors
   if (err.name === 'MulterError') {
-    res.status(400).json({
+    res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
       success: false,
       message: `File upload error: ${err.message}`,
       error: {

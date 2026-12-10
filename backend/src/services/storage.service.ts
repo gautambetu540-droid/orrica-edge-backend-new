@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { randomUUID } from 'node:crypto';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { config } from '../config';
 
 const s3Bucket = process.env.AWS_S3_BUCKET_NAME || '';
@@ -29,11 +30,12 @@ export const uploadResumeFile = async (
 ): Promise<UploadFileResult> => {
   const sanitizedName = candidateName.toLowerCase().replace(/[^a-z0-9]/g, '-');
   const ext = path.extname(file.originalname).toLowerCase();
-  const fileKey = `resumes/${sanitizedName}-${Date.now()}${ext}`;
+  const fileName = `resume-${randomUUID()}${ext}`;
+  const fileKey = `resumes/${sanitizedName}-${Date.now()}-${randomUUID()}${ext}`;
 
   // If AWS S3 credentials are provided, upload to AWS S3 bucket
   if (s3Client && s3Bucket) {
-    const fileBuffer = fs.readFileSync(file.path);
+    const fileBuffer = file.buffer;
     await s3Client.send(
       new PutObjectCommand({
         Bucket: s3Bucket,
@@ -42,13 +44,6 @@ export const uploadResumeFile = async (
         ContentType: file.mimetype,
       })
     );
-
-    // Remove temp file from local disk after S3 upload
-    try {
-      fs.unlinkSync(file.path);
-    } catch (e) {
-      // ignore unlink error
-    }
 
     const s3Url = `https://${s3Bucket}.s3.${s3Region}.amazonaws.com/${fileKey}`;
     return {
@@ -59,13 +54,22 @@ export const uploadResumeFile = async (
   }
 
   // Fallback to local storage URL
-  const localUrl = `/uploads/${file.filename}`;
+  await fs.promises.mkdir(config.upload.dir, { recursive: true });
+  await fs.promises.writeFile(path.join(config.upload.dir, fileName), file.buffer, { flag: 'wx', mode: 0o600 });
   return {
-    fileUrl: localUrl,
-    key: file.filename,
+    fileUrl: '/uploads/' + fileName,
+    key: fileName,
     storageType: 'LOCAL',
   };
 };
+
+export async function readLegacyS3Resume(url: URL) {
+  if (!s3Client || url.protocol !== 'https:' || url.host !== `${s3Bucket}.s3.${s3Region}.amazonaws.com`) return null;
+  const key = decodeURIComponent(url.pathname.slice(1));
+  if (!/^resumes\/[\w.-]+$/.test(key)) return null;
+  const reply = await s3Client.send(new GetObjectCommand({ Bucket: s3Bucket, Key: key }));
+  return reply.Body ? { stream: reply.Body, size: reply.ContentLength } : null;
+}
 
 export const deleteResumeFile = async (fileKey: string): Promise<boolean> => {
   try {
