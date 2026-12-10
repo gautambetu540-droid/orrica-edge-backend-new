@@ -1,0 +1,42 @@
+name: Resume verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['backend/**', '.github/workflows/resume-verification.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql://test:test@127.0.0.1:1/test
+      NODE_ENV: test
+      JWT_ACCESS_SECRET: fixture-access-secret-for-ci-only-12345
+      JWT_REFRESH_SECRET: fixture-refresh-secret-for-ci-only-12345
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+      - run: npm test
+      - run: npm run test:resume-drive
+      - run: npx --yes firebase-tools@14 emulators:exec --config firebase.json --only firestore --project demo-orrica-resumes "npm run test:resume-firestore"

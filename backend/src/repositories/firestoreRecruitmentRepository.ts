@@ -1,3 +1,4 @@
+import { prepareResumePatch, type ResumeDraft } from '../services/resumeMetadata';
 import { randomUUID } from 'node:crypto';
 import { requireFirestoreDb } from '../config/firebase';
 import { FIRESTORE_COLLECTIONS, buildUniqueLockKeys } from '../migration/firestoreSchema';
@@ -377,6 +378,7 @@ export async function submitFirestoreJobApplication(params: {
   notice: string | null;
   experience: number;
   uploadUrl: string | null;
+  resumeDraft?: ResumeDraft | null;
   atsMatch: { score: number; matchReason: string; missingSkills: string[] };
 }): Promise<{ candidate: Record<string, any>; application: Record<string, any> }> {
   const db = requireFirestoreDb();
@@ -468,6 +470,8 @@ export async function submitFirestoreJobApplication(params: {
     };
 
     const candidateId = existingCandidate ? String(existingCandidate.id) : randomUUID();
+    const appId = randomUUID();
+    const resume = params.resumeDraft ? { ...params.resumeDraft, applicationId: appId } : null;
 
     // Check duplicate application for (jobId, candidateId) before any writes
     const appLockSpec = {
@@ -496,10 +500,11 @@ export async function submitFirestoreJobApplication(params: {
       savedCandidate = await updateFirestoreModelDoc(
         'candidate',
         candidateId,
-        {
+        (previous) => ({
           ...commonCandidateFields,
-          ...(params.uploadUrl ? { resumeUrl: params.uploadUrl } : {}),
-        },
+          ...(resume ? prepareResumePatch({ ...previous, id: candidateId }, resume, false)
+            : params.uploadUrl ? { resumeUrl: params.uploadUrl } : {}),
+        }),
         {
           db,
           tx,
@@ -514,6 +519,7 @@ export async function submitFirestoreJobApplication(params: {
           candidateCode: generatedCandidateCode,
           email: normalizedEmail,
           resumeUrl: params.uploadUrl || '',
+          ...(resume ? prepareResumePatch({ id: candidateId, candidateCode: generatedCandidateCode }, resume, false) : {}),
           status: 'Submitted',
           isArchived: false,
           ...commonCandidateFields,
@@ -526,7 +532,6 @@ export async function submitFirestoreJobApplication(params: {
       );
     }
 
-    const appId = randomUUID();
     const savedApp = await createFirestoreModelDoc(
       'application',
       {

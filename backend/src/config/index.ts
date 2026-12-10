@@ -99,7 +99,7 @@ export const config = {
 
   upload: {
     dir: path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads'),
-    maxFileSizeMb: parseInt(process.env.MAX_FILE_SIZE_MB || '5', 10),
+    maxFileSizeMb: Math.min(25, Math.max(1, Number(process.env.MAX_FILE_SIZE_MB) || 5)),
   },
 
   firebase: {

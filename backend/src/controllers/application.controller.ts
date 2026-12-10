@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
 import { analyzeAtsMatch } from '../services/ats.service';
-import { uploadResumeFile } from '../services/storage.service';
+import { attachPostgresResume, driveUploadsEnabled, finalizeSubmittedResume, findResumeOwner, settleFailedResume, stageResume } from '../services/resumeBank';
+import type { ResumeDraft } from '../services/resumeMetadata';
 import { sendApplicationReceivedEmailAsync } from '../services/email.service';
 import { sendSuccess, sendError } from '../utils/response';
 import { logAudit } from '../services/audit.service';
@@ -57,6 +58,8 @@ const applySchema = z.object({
 
 // 1. Submit Application with Resume Upload
 export const applyForJob = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  let resumeDraft: ResumeDraft | null = null;
+  let resumeEmail = '';
   try {
     const data = applySchema.parse(req.body);
 
@@ -87,8 +90,11 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    // Upload resume to S3 or local storage
-    const uploadResult = req.file ? await uploadResumeFile(req.file, data.fullName) : null;
+    resumeEmail = data.email.toLowerCase();
+    const previousResume = req.file && driveUploadsEnabled() ? await findResumeOwner(resumeEmail) : null;
+    const { legacy: uploadResult, draft } = await stageResume(req.file, data.fullName, Boolean(previousResume?.resumeUrl),
+      req.body.resumeConsent, { previous: previousResume });
+    resumeDraft = draft;
 
     // Compute ATS match in memory
     const experience = data.totalExperience ?? data.experienceYears ?? 0;
@@ -129,6 +135,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
           notice,
           experience,
           uploadUrl: uploadResult?.fileUrl || null,
+          resumeDraft,
           atsMatch,
         })
       : await prisma.$transaction(async (tx) => {
@@ -256,8 +263,11 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
             client: tx,
           });
 
-          return { candidate: cand, application: app };
+          return { candidate: await attachPostgresResume(tx, cand, resumeDraft ? { ...resumeDraft, applicationId: app.id } : null, false), application: app };
         });
+
+    await finalizeSubmittedResume(req, resumeDraft, candidate);
+    resumeDraft = null;
 
     // Notify all active Admins & relevant recruiters of new candidate application
     try {
@@ -294,6 +304,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
       console.warn('[APPLY NOTIFICATION ERROR]:', notifErr.message);
     }
 
+
     // Fire non-blocking email in background
     sendApplicationReceivedEmailAsync(
       candidate.fullName || candidate.name || 'Candidate',
@@ -322,6 +333,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
       201
     );
   } catch (err: any) {
+    await settleFailedResume(resumeDraft, async () => (await findResumeOwner(resumeEmail))?.resumeStorage);
     if (err.message === 'DUPLICATE_APPLICATION') {
       sendError(res, 'You have already submitted an application for this position.', 409);
       return;
