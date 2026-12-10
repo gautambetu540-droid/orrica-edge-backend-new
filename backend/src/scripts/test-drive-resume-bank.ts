@@ -18,6 +18,7 @@ const reservations = new Map<string, string>();
 let nextFile = 1;
 let refreshes = 0;
 let rejectOnce = false;
+let throttleOnce = false;
 let scannerRejects = false;
 
 const mockFetch: typeof fetch = async (value, options) => {
@@ -32,6 +33,10 @@ const mockFetch: typeof fetch = async (value, options) => {
   if (uri.host !== 'www.googleapis.com') throw new Error('Unexpected outbound request during test');
   assert.match(new Headers(options?.headers).get('authorization') || '', /^Bearer LOCAL-TEST-\d+$/);
   if (rejectOnce) { rejectOnce = false; return new Response(null, { status: 401 }); }
+  if (throttleOnce) {
+    throttleOnce = false;
+    return Response.json({ error: { errors: [{ reason: 'userRateLimitExceeded' }] } }, { status: 403 });
+  }
   if (uri.pathname.endsWith('/generateIds')) return Response.json({ ids: ['fixture-' + nextFile++] });
   const id = uri.pathname.match(/\/files\/([^/]+)$/)?.[1];
   if (id) {
@@ -46,6 +51,10 @@ const mockFetch: typeof fetch = async (value, options) => {
   }
   if (method === 'GET') {
     const query = uri.searchParams.get('q') || '';
+    if (query.includes('appProperties has')) {
+      return Response.json({ files: [...files.values()].filter((item) => item.appProperties?.orricaResume && !item.trashed),
+        nextPageToken: 'fixture-resume-page' });
+    }
     const name = query.match(/name = '([^']+)'/)?.[1];
     const parent = query.match(/and '([^']+)' in parents/)?.[1];
     return Response.json({ files: [...files.values()].filter((owned) =>
@@ -120,6 +129,16 @@ async function run() {
     folder.shared = true;
     await assert.rejects(first.folder(new Date('2026-11-30T20:00:00Z'), false), { code: 'DRIVE_FILE_NOT_PRIVATE' });
     folder.shared = false;
+    const stagedId = await first.upload({ name: 'Resume-7aeb4d4e-6477-47e9-96e5-f7d21e1fcb7d.pdf',
+      bytes: pdf, mimeType: 'application/pdf' }, folder1, 'candidate-1');
+    throttleOnce = true;
+    const stagePage = await first.listStagedUploads(new Date());
+    assert.equal(stagePage.nextPageToken, 'fixture-resume-page');
+    assert.equal(stagePage.files[0]?.id, stagedId);
+    assert.equal(stagePage.files[0]?.appProperties?.candidateRef, 'candidate-1');
+    await first.rename(stagedId, 'candidate-1_v1.pdf');
+    assert.equal((await first.listStagedUploads(new Date())).files.length, 0);
+    await first.trash(stagedId);
     const inspected = await inspectResume(pdf, 'dummy.pdf', 1000);
     await assert.rejects(inspectResume(Buffer.from('not PDF'), 'fake.pdf', 1000), { code: 'INVALID_RESUME' });
     await assert.rejects(inspectResume(Buffer.from('incorrect zip contents'), 'dummy.docx', 1000), { code: 'INVALID_RESUME' });

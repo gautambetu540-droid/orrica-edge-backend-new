@@ -35,6 +35,7 @@
     "test:resume-drive": "tsx src/scripts/test-drive-resume-bank.ts",
     "test:resume-firestore": "tsx src/scripts/test-resume-firestore-emulator.ts",
     "smoke:resume-drive": "tsx src/scripts/smoke-drive-resume-bank.ts",
+    "reconcile:resume-drive": "tsx src/scripts/reconcile-drive-resumes.ts",
     "seed:subadmin": "tsx src/scripts/seed-subadmin.ts",
     "test:email": "tsx src/scripts/test-email.ts",
     "test:firebase": "tsx src/scripts/test-firebase-connection.ts",

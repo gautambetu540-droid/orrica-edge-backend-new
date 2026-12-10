@@ -26,6 +26,8 @@ type DriveFile = {
   driveId?: string;
   parents?: string[];
   permissions?: Array<{ type: string; role: string }>;
+  appProperties?: Record<string, string>;
+  createdTime?: string;
 };
 type FolderRegistry = (key: string, suggestedId: string) => Promise<string>;
 type Fetcher = typeof fetch;
@@ -112,12 +114,16 @@ export class GoogleResumeDrive {
       }).catch(() => null);
       if (response && (response.ok || expected.includes(response.status))) return response;
       const status = response?.status;
-      await response?.body?.cancel().catch(() => {});
+      const googleError = status === 403 ? await response?.json().catch(() => null) : null;
+      const throttled = Array.isArray(googleError?.error?.errors) &&
+        googleError.error.errors.some((item: { reason?: string } | null) =>
+          item?.reason === 'userRateLimitExceeded' || item?.reason === 'rateLimitExceeded');
+      if (!googleError) await response?.body?.cancel().catch(() => {});
       if (status === 401) {
         if (this.token?.value === token) this.token = undefined;
         continue;
       }
-      if (status && status !== 429 && status < 500) break;
+      if (status && status !== 429 && status < 500 && !throttled) break;
       if (attempt < 2) {
         const retryAfter = Number(response?.headers.get('Retry-After')) * 1000;
         const backoff = 200 * 2 ** attempt + Math.random() * 200;
@@ -209,12 +215,11 @@ export class GoogleResumeDrive {
     return this.assertPrivate(folder, FOLDER_MIME).id;
   }
 
-  async upload(file: { name: string; mimeType: string; bytes: Buffer }, parent: string): Promise<string> {
+  async upload(file: { name: string; mimeType: string; bytes: Buffer }, parent: string, candidateId?: string): Promise<string> {
     const id = await this.id();
     const boundary = 'resume_' + randomUUID();
-    // Do not include candidate names or contact details in Drive file names or app properties.
     const metadata = { id, name: file.name, mimeType: file.mimeType, parents: [parent],
-      appProperties: { orricaResume: '1' } };
+      appProperties: { orricaResume: '1', ...(candidateId ? { candidateRef: candidateId } : {}) } };
     const body = Buffer.concat([
       Buffer.from('--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(metadata)
         + '\r\n--' + boundary + '\r\nContent-Type: ' + file.mimeType + '\r\n\r\n'),
@@ -258,5 +263,21 @@ export class GoogleResumeDrive {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
     });
     await response.body?.cancel().catch(() => {});
+  }
+
+  async listStagedUploads(olderThan: Date, pageToken?: string) {
+    const query = new URLSearchParams({
+      q: "trashed = false and appProperties has { key='orricaResume' and value='1' } and name contains 'Resume-'"
+        + " and createdTime < '" + olderThan.toISOString() + "'",
+      fields: 'nextPageToken,files(' + FILE_FIELDS + ',appProperties)',
+      pageSize: '25', orderBy: 'createdTime', spaces: 'drive',
+      ...(pageToken ? { pageToken } : {}),
+    });
+    const response = await this.request(DRIVE_API + '/files?' + query);
+    const result = await response.json().catch(() => { throw resumeUnavailable(); });
+    if (!Array.isArray(result.files)) throw resumeUnavailable();
+    const files = (result.files as DriveFile[]).filter((file) => /^Resume-[a-f\d-]{36}\.(pdf|docx?)$/i.test(file.name))
+      .map((file) => this.assertPrivate(file));
+    return { files, nextPageToken: typeof result.nextPageToken === 'string' ? result.nextPageToken : null };
   }
 }

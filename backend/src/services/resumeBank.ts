@@ -94,7 +94,7 @@ export async function stageResume(
   const now = new Date();
   const store = resumeDrive();
   const parent = await store.folder(now, updating);
-  const fileId = await store.upload({ name: 'Resume-' + randomUUID() + extension, mimeType, bytes: file.buffer }, parent);
+  const fileId = await store.upload({ name: 'Resume-' + randomUUID() + extension, mimeType, bytes: file.buffer }, parent, previous?.id);
   return { legacy: null, draft: { fileId, name, mimeType, size, hash, uploadedAt: now.toISOString(),
     ...(uploadedBy ? { uploadedBy } : {}) } };
 }
