@@ -1,0 +1,104 @@
+name: AWS RDS to Neon Migration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      OLD_DATABASE_URL: ${{ secrets.OLD_DATABASE_URL }}
+      NEON_DIRECT_URL: ${{ secrets.NEON_DIRECT_URL }}
+      AWS_REGION: ap-south-1
+      SG_ID: sg-09e4891bfa4f0f80c
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Install PostgreSQL client
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+
+      - name: Allow temporary runner IP
+        run: |
+          IP=$(curl -4fsS https://checkip.amazonaws.com)
+          RULE_ID=$(aws ec2 authorize-security-group-ingress \
+            --group-id "$SG_ID" \
+            --protocol tcp \
+            --port 5432 \
+            --cidr "$IP/32" \
+            --query 'SecurityGroupRules[0].SecurityGroupRuleId' \
+            --output text)
+          echo "RULE_ID=$RULE_ID" >> "$GITHUB_ENV"
+
+      - name: Check database connections
+        run: |
+          psql "$OLD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "SELECT version();"
+          psql "$NEON_DIRECT_URL" -X -v ON_ERROR_STOP=1 -c "SELECT version();"
+
+      - name: Verify Neon is empty
+        run: |
+          COUNT=$(psql "$NEON_DIRECT_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public';")
+          if [ "$COUNT" != "0" ]; then
+            echo "Target is not empty. Migration stopped."
+            exit 1
+          fi
+
+      - name: Export AWS PostgreSQL
+        run: |
+          pg_dump \
+            --format=custom \
+            --no-owner \
+            --no-acl \
+            --file=backup.dump \
+            "$OLD_DATABASE_URL"
+
+      - name: Restore database to Neon
+        run: |
+          pg_restore \
+            --no-owner \
+            --no-acl \
+            --single-transaction \
+            --exit-on-error \
+            --dbname="$NEON_DIRECT_URL" \
+            backup.dump
+
+      - name: Verify migrated tables
+        run: |
+          psql "$OLD_DATABASE_URL" -X -At -c "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename;" > source.txt
+          psql "$NEON_DIRECT_URL" -X -At -c "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename;" > target.txt
+          diff source.txt target.txt
+          echo "Table names verified."
+
+      - name: Remove temporary AWS access
+        if: always()
+        run: |
+          if [ -n "${RULE_ID:-}" ]; then
+            aws ec2 revoke-security-group-ingress \
+              --group-id "$SG_ID" \
+              --security-group-rule-ids "$RULE_ID"
+          fi
+
+      - name: Delete temporary backup
+        if: always()
+        run: rm -f backup.dump source.txt target.txt
