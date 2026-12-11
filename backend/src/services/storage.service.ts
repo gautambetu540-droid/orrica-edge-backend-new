@@ -1,91 +1,58 @@
 import fs from 'fs';
 import path from 'path';
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { config } from '../config';
-
-const s3Bucket = process.env.AWS_S3_BUCKET_NAME || '';
-const s3Region = process.env.AWS_REGION || 'ap-south-1';
-const hasS3Config = !!(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY && s3Bucket);
-
-const s3Client = hasS3Config
-  ? new S3Client({
-      region: s3Region,
-      credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
-      },
-    })
-  : null;
+import { randomUUID } from 'crypto';
 
 export interface UploadFileResult {
   fileUrl: string;
   key: string;
-  storageType: 'S3' | 'LOCAL';
+  storageType: 'DRIVE';
 }
 
-export const uploadResumeFile = async (
-  file: Express.Multer.File,
-  candidateName: string
-): Promise<UploadFileResult> => {
-  const sanitizedName = candidateName.toLowerCase().replace(/[^a-z0-9]/g, '-');
-  const ext = path.extname(file.originalname).toLowerCase();
-  const fileKey = `resumes/${sanitizedName}-${Date.now()}${ext}`;
+async function driveToken(): Promise<string> {
+  const { GOOGLE_DRIVE_CLIENT_ID: client_id, GOOGLE_DRIVE_CLIENT_SECRET: client_secret, GOOGLE_DRIVE_REFRESH_TOKEN: refresh_token } = process.env;
+  if (!client_id || !client_secret || !refresh_token) throw new Error('Resume storage is not configured');
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST', body: new URLSearchParams({ client_id, client_secret, refresh_token, grant_type: 'refresh_token' }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const result = await response.json() as { access_token?: string };
+  if (!response.ok || !result.access_token) throw new Error('Resume storage authorization failed');
+  return result.access_token;
+}
 
-  // If AWS S3 credentials are provided, upload to AWS S3 bucket
-  if (s3Client && s3Bucket) {
-    const fileBuffer = fs.readFileSync(file.path);
-    await s3Client.send(
-      new PutObjectCommand({
-        Bucket: s3Bucket,
-        Key: fileKey,
-        Body: fileBuffer,
-        ContentType: file.mimetype,
-      })
-    );
-
-    // Remove temp file from local disk after S3 upload
-    try {
-      fs.unlinkSync(file.path);
-    } catch (e) {
-      // ignore unlink error
-    }
-
-    const s3Url = `https://${s3Bucket}.s3.${s3Region}.amazonaws.com/${fileKey}`;
-    return {
-      fileUrl: s3Url,
-      key: fileKey,
-      storageType: 'S3',
-    };
-  }
-
-  // Fallback to local storage URL
-  const localUrl = `/uploads/${file.filename}`;
-  return {
-    fileUrl: localUrl,
-    key: file.filename,
-    storageType: 'LOCAL',
-  };
-};
-
-export const deleteResumeFile = async (fileKey: string): Promise<boolean> => {
+export const uploadResumeFile = async (file: Express.Multer.File, _candidateName: string): Promise<UploadFileResult> => {
   try {
-    if (s3Client && s3Bucket && fileKey.startsWith('resumes/')) {
-      await s3Client.send(
-        new DeleteObjectCommand({
-          Bucket: s3Bucket,
-          Key: fileKey,
-        })
-      );
-      return true;
-    }
-
-    const localPath = path.join(config.upload.dir, path.basename(fileKey));
-    if (fs.existsSync(localPath)) {
-      fs.unlinkSync(localPath);
-    }
-    return true;
-  } catch (err: any) {
-    console.error('[STORAGE DELETE ERROR]:', err.message);
-    return false;
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!['.pdf', '.docx'].includes(ext)) throw new Error('Unsupported resume type');
+    const token = await driveToken();
+    const name = 'resume-' + randomUUID() + ext;
+    const mime = ext === '.pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const boundary = randomUUID();
+    const body = Buffer.concat([
+      Buffer.from('--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify({ name, mimeType: mime }) + '\r\n--' + boundary + '\r\nContent-Type: ' + mime + '\r\n\r\n'),
+      await fs.promises.readFile(file.path),
+      Buffer.from('\r\n--' + boundary + '--\r\n'),
+    ]);
+    const response = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'multipart/related; boundary=' + boundary }, body, signal: AbortSignal.timeout(20000),
+    });
+    const result = await response.json() as { id?: string };
+    if (!response.ok || !result.id || !/^[A-Za-z0-9_-]+$/.test(result.id)) throw new Error('Resume storage upload failed');
+    return { fileUrl: 'drive:' + result.id + ext, key: 'drive:' + result.id + ext, storageType: 'DRIVE' };
+  } finally {
+    await fs.promises.unlink(file.path).catch(() => undefined);
   }
 };
+
+export async function readDriveResume(reference: string) {
+  const match = /^drive:([A-Za-z0-9_-]+)(\.pdf|\.docx)$/.exec(reference);
+  if (!match) throw new Error('Invalid resume reference');
+  const response = await fetch('https://www.googleapis.com/drive/v3/files/' + match[1] + '?alt=media', {
+    headers: { Authorization: 'Bearer ' + await driveToken() }, signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error('Resume unavailable');
+  return { bytes: Buffer.from(await response.arrayBuffer()), ext: match[2] };
+}
+
+// Legacy references are retained; never delete arbitrary Drive files from untrusted input.
+export const deleteResumeFile = async (_fileKey: string): Promise<boolean> => false;
