@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   migrate:
+    environment: OLD_DATABASE_URL
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
