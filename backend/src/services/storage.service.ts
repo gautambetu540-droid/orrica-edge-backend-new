@@ -12,11 +12,16 @@ async function driveToken(): Promise<string> {
   const { GOOGLE_DRIVE_CLIENT_ID: client_id, GOOGLE_DRIVE_CLIENT_SECRET: client_secret, GOOGLE_DRIVE_REFRESH_TOKEN: refresh_token } = process.env;
   if (!client_id || !client_secret || !refresh_token) throw new Error('Resume storage is not configured');
   const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST', body: new URLSearchParams({ client_id, client_secret, refresh_token, grant_type: 'refresh_token' }),
+    method: 'POST', body: new URLSearchParams({ client_id: client_id.trim(), client_secret: client_secret.trim(), refresh_token: refresh_token.trim(), grant_type: 'refresh_token' }),
     signal: AbortSignal.timeout(15000),
   });
-  const result = await response.json() as { access_token?: string };
-  if (!response.ok || !result.access_token) throw new Error('Resume storage authorization failed');
+  const result = await response.json() as { access_token?: string; error?: string };
+  if (!response.ok || !result.access_token) {
+    const allowed = ['invalid_client', 'invalid_grant', 'unauthorized_client', 'invalid_request', 'unsupported_grant_type', 'invalid_scope', 'access_denied', 'temporarily_unavailable', 'server_error', 'deleted_client'];
+    const code = allowed.includes(result.error || '') ? result.error : 'unknown';
+    console.error('[DRIVE OAUTH] status=' + response.status + ' code=' + code);
+    throw new Error('Resume storage authorization failed');
+  }
   return result.access_token;
 }
 
