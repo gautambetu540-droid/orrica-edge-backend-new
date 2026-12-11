@@ -40,7 +40,29 @@ import {
   exportSubAdminSelectedCandidates,
 } from '../controllers/sub-admin-selection.controller';
 
+import { prisma } from '../prisma/client';
+import { readDriveResume } from '../services/storage.service';
+
 const router = Router();
+
+// Initially restrict private resume access to active administrators.
+router.get('/:id/resume', authenticateJwt, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res, next) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { isActive: true, role: true } });
+    if (!user?.isActive || !['SUPER_ADMIN', 'ADMIN'].includes(user.role)) {
+      res.status(403).json({ success: false, message: 'Access denied' }); return;
+    }
+    const candidate = await prisma.candidate.findUnique({ where: { id: req.params.id }, select: { resumeUrl: true } });
+    if (!candidate?.resumeUrl?.startsWith('drive:')) {
+      res.status(404).json({ success: false, message: 'Resume unavailable; please upload again' }); return;
+    }
+    const file = await readDriveResume(candidate.resumeUrl);
+    res.set('Cache-Control', 'private, no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.attachment('resume' + file.ext);
+    res.send(file.bytes);
+  } catch (error) { next(error); }
+});
 
 // Duplicate Candidate Check API
 router.post(
