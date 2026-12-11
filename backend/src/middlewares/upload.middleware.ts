@@ -47,13 +47,13 @@ const resumeParser = multer({
 });
 
 
-// Conservative structural checks, not an antivirus or a full PDF parser.
+// Basic structural checks, not an antivirus or a full PDF parser. Compressed PDF objects are not inspected; object streams are standard PDF features.
 function validateResume(data: Buffer, ext: string): void {
   if (ext === '.pdf') {
     if (!data.subarray(0, 8).toString('ascii').startsWith('%PDF-') ||
         !/%%EOF\s*$/.test(data.toString('latin1'))) throw new Error('Invalid PDF');
     const raw = data.toString('latin1').replace(/#([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
-    if (/\/(?:JavaScript|JS|Launch|EmbeddedFile|EmbeddedFiles|RichMedia|OpenAction|AA|XFA|Encrypt|ObjStm)\b/i.test(raw))
+    if (/\/(?:JavaScript|JS|Launch|EmbeddedFile|EmbeddedFiles|RichMedia|OpenAction|AA|XFA|Encrypt)\b/i.test(raw))
       throw new Error('Unsupported PDF features');
     return;
   }
