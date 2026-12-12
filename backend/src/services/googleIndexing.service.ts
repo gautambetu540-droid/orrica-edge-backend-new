@@ -6,6 +6,14 @@ interface IndexingCredentials {
 }
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
+const SEARCH_ORIGIN = 'https://www.orricaedge.com';
+
+export function getGoogleJobUrl(slug: string): string {
+  const canonicalSlug = slug.trim()
+    .replace(/-copy(?:-\d+)?(?=-oe-|$)/gi, '')
+    .replace(/-oe-(\d{4})-(\d+)$/i, (_, year, seq) => `-oe-${year}-${seq.padStart(5, '0')}`);
+  return `${SEARCH_ORIGIN}/jobs/${encodeURIComponent(canonicalSlug)}`;
+}
 
 const getCredentials = (): IndexingCredentials | null => {
   const jsonEnv = process.env.GOOGLE_INDEXING_CREDENTIALS_JSON || process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
@@ -61,6 +69,7 @@ const getAccessToken = async (creds: IndexingCredentials): Promise<string | null
 
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
+      signal: AbortSignal.timeout(5000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
@@ -94,47 +103,40 @@ export const publishGoogleIndexingUrl = async (
 ): Promise<void> => {
   const creds = getCredentials();
   if (!creds) {
-    // Graceful silent skip if credentials are not configured yet
-    return;
+    throw new Error('Google Indexing API credentials are not configured');
   }
 
-  try {
-    const token = await getAccessToken(creds);
-    if (!token) return;
+  const token = await getAccessToken(creds);
+  if (!token) throw new Error('Google Indexing API authentication failed');
 
-    const res = await fetch('https://indexing.googleapis.com/v3/urlNotifications:publish', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        url,
-        type,
-      }),
-    });
-
-    if (res.ok) {
-      console.log(`[GOOGLE-INDEXING] Successfully submitted ${type} for ${url}`);
-    } else {
-      console.warn(`[GOOGLE-INDEXING] Notice: ${res.status} when submitting ${url}:`, await res.text());
-    }
-  } catch (err: any) {
-    console.warn(`[GOOGLE-INDEXING] Network warning for ${url}:`, err?.message || err);
+  const res = await fetch('https://indexing.googleapis.com/v3/urlNotifications:publish', {
+    method: 'POST',
+    signal: AbortSignal.timeout(5000),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ url, type }),
+  });
+  if (!res.ok) {
+    throw new Error(`Google Indexing API rejected the request (HTTP ${res.status})`);
   }
+  console.log(`[GOOGLE-INDEXING] Successfully submitted ${type} for ${url}`);
 };
 
-export const notifyJobUrlUpdated = (slug: string): void => {
+function notifyJobUrl(slug: string, type: 'URL_UPDATED' | 'URL_DELETED') {
   if (!slug) return;
-  const baseUrl = process.env.FRONTEND_URL || 'https://www.orricaedge.com';
-  const url = `${baseUrl.replace(/\/+$/, '')}/jobs/${slug}`;
-  publishGoogleIndexingUrl(url, 'URL_UPDATED').catch(() => {});
+  const url = getGoogleJobUrl(slug);
+  publishGoogleIndexingUrl(url, type).catch((error: unknown) => {
+    console.warn('[GOOGLE-INDEXING] Notification failed:', url, error instanceof Error ? error.message : 'Request failed');
+  });
+}
+
+export const notifyJobUrlUpdated = (slug: string): void => {
+  notifyJobUrl(slug, 'URL_UPDATED');
 };
 
 export const notifyJobUrlDeleted = (slug: string): void => {
-  if (!slug) return;
-  const baseUrl = process.env.FRONTEND_URL || 'https://www.orricaedge.com';
-  const url = `${baseUrl.replace(/\/+$/, '')}/jobs/${slug}`;
-  publishGoogleIndexingUrl(url, 'URL_DELETED').catch(() => {});
+  notifyJobUrl(slug, 'URL_DELETED');
 };
 

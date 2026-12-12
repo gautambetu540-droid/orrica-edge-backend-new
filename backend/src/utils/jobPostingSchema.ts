@@ -1,3 +1,5 @@
+import { getGoogleJobUrl } from '../services/googleIndexing.service';
+
 /**
  * Backend JobPosting Structured Data Generator
  * Fully aligned with frontend and Google for Jobs specifications
@@ -150,15 +152,12 @@ export interface ParsedJobLocation {
 
 export function parseJobLocation(locationRaw?: unknown, workModeRaw?: unknown): ParsedJobLocation {
   const workModeStr = String(workModeRaw || '').trim().toLowerCase();
-  const locStr = String(locationRaw || '').trim();
+  const locStr = String(locationRaw || '')
+    .trim()
+    .replace(/\s*\/\s*(?:hybrid|remote|wfh|on-site|onsite|in[\s-]?office)\s*$/i, '');
 
-  const isRemote =
-    workModeStr.includes('remote') ||
-    workModeStr.includes('wfh') ||
-    workModeStr.includes('work from home') ||
-    workModeStr.includes('work-from-home') ||
-    locStr.toLowerCase().includes('remote') ||
-    locStr.toLowerCase().includes('work from home');
+  const remoteMode = /^(?:fully[\s_-]+)?(?:remote|wfh|work[\s_-]+from[\s_-]+home)(?:\s*\(100%\))?$/i;
+  const isRemote = remoteMode.test(workModeStr || locStr);
 
   const isPanIndia =
     /^pan[- ]?india$/i.test(locStr) ||
@@ -173,29 +172,47 @@ export function parseJobLocation(locationRaw?: unknown, workModeRaw?: unknown): 
     };
   }
 
+  // Extract locality and optional sector/street address
   let addressLocality = '';
   let streetAddress: string | undefined = undefined;
   let addressRegion: string | undefined = undefined;
 
   if (locStr) {
+    // Handle comma separated strings like "Gurugram, Haryana" or already-formatted "Sector 127, Noida, Uttar Pradesh"
     const parts = locStr.split(',').map((p) => p.trim()).filter(Boolean);
     const firstPart = parts[0] || '';
     const secondPart = parts[1] || '';
+    const thirdPart = parts[2] || '';
 
-    const sectorMatch = firstPart.match(/^([a-zA-Z\s]+?)\s+(sector\s*\d+[a-zA-Z]?|\d{2,3})$/i);
-    if (sectorMatch) {
-      addressLocality = sectorMatch[1].trim();
-      const sec = sectorMatch[2].trim();
-      streetAddress = /^sector/i.test(sec) ? sec : `Sector ${sec}`;
+    const leadingSectorOnly = firstPart.match(/^sec(?:tor)?[\s-]*(\d+[a-zA-Z]?)$/i);
+    if (leadingSectorOnly && secondPart) {
+      streetAddress = `Sector ${leadingSectorOnly[1].toUpperCase()}`;
+      addressLocality = secondPart;
+      if (thirdPart) {
+        addressRegion = thirdPart;
+      }
     } else {
-      addressLocality = firstPart;
+      // Check sector patterns like "Noida Sector 57", "Noida Sec 127", or "Noida 127"
+      const sectorMatch = firstPart.match(/^([a-zA-Z\s]+?)\s+(?:sec(?:tor)?[\s-]*(\d{1,3}[a-zA-Z]?)|(\d{1,3}[a-zA-Z]?))$/i);
+      if (sectorMatch) {
+        addressLocality = sectorMatch[1].trim();
+        const secNum = (sectorMatch[2] || sectorMatch[3] || '').trim().toUpperCase();
+        if (secNum) {
+          streetAddress = `Sector ${secNum}`;
+        }
+      } else {
+        addressLocality = firstPart;
+      }
+
+      if (secondPart && !addressRegion) {
+        addressRegion = secondPart;
+      }
     }
 
+    // Match region / state from canonical city mapping when available
     const lookupKey = addressLocality.toLowerCase();
     if (INDIAN_CITY_TO_REGION[lookupKey]) {
       addressRegion = INDIAN_CITY_TO_REGION[lookupKey];
-    } else if (secondPart) {
-      addressRegion = secondPart;
     }
   }
 
@@ -209,6 +226,10 @@ export function parseJobLocation(locationRaw?: unknown, workModeRaw?: unknown): 
   };
 }
 
+/**
+ * Formats location strings consistently for public display without exposing raw internal codes
+ * (e.g., "Noida 127" -> "Sector 127, Noida, Uttar Pradesh").
+ */
 export interface ParsedJobSalary {
   hasSalary: boolean;
   currency: 'INR';
@@ -227,6 +248,7 @@ export function parseJobSalary(
   const text = String(salaryTextRaw || '').trim();
   const lowerText = text.toLowerCase();
 
+  // If salary is explicitly undisclosed, competitive, or negotiable -> omit baseSalary
   const isUndisclosed =
     /competitive/i.test(lowerText) ||
     /best in industry/i.test(lowerText) ||
@@ -236,6 +258,7 @@ export function parseJobSalary(
     /as per norms/i.test(lowerText) ||
     /as per company/i.test(lowerText);
 
+  // Extract numbers from text if min/max are not provided
   let minNum = Number(salaryMinRaw);
   let maxNum = Number(salaryMaxRaw);
 
@@ -257,6 +280,7 @@ export function parseJobSalary(
     return null;
   }
 
+  // Determine pay unitText
   let unitText: 'HOUR' | 'DAY' | 'WEEK' | 'MONTH' | 'YEAR' = 'MONTH';
 
   if (lowerText.includes('hour') || lowerText.includes('/hr') || lowerText.includes('per hour')) {
@@ -286,6 +310,10 @@ export function parseJobSalary(
   ) {
     unitText = 'MONTH';
   } else {
+    // Infer from magnitude in Indian Rupee market:
+    // If <= 100 -> Lakhs Per Annum (e.g. 3.5 - 6.0 LPA)
+    // If >= 4000 and < 100000 -> Monthly CTC (e.g. 15,000 - 30,000/month)
+    // If >= 100000 -> Annual CTC (e.g. 350,000 - 500,000/year)
     if (minNum > 0 && minNum <= 100) {
       unitText = 'YEAR';
     } else if (minNum >= 4000 && minNum < 100000) {
@@ -295,6 +323,7 @@ export function parseJobSalary(
     }
   }
 
+  // Convert Lakhs to full INR if unit is YEAR and value <= 100
   let finalMin = minNum > 0 ? minNum : undefined;
   let finalMax = maxNum > 0 ? maxNum : undefined;
 
@@ -307,12 +336,14 @@ export function parseJobSalary(
     }
   }
 
+  // Ensure min <= max
   if (finalMin !== undefined && finalMax !== undefined && finalMin > finalMax) {
     const temp = finalMin;
     finalMin = finalMax;
     finalMax = temp;
   }
 
+  // If only one value or min === max, return single value
   if (finalMin !== undefined && finalMax !== undefined && finalMin === finalMax) {
     return {
       hasSalary: true,
@@ -343,46 +374,101 @@ export function parseJobSalary(
   };
 }
 
-export function buildBackendJobPostingJsonLd(job: any, siteOrigin = 'https://www.orricaedge.com'): Record<string, any> | null {
+/* ------------------------------------------------------------------ */
+/* 5. Date Helpers                                                     */
+/* ------------------------------------------------------------------ */
+type JobCompensationInput = {
+  salaryMin?: unknown;
+  salaryMax?: unknown;
+  salaryText?: string | null;
+  ctc?: string | null;
+  contentHtml?: string | null;
+  descriptionHtml?: string | null;
+  description?: string | null;
+};
+
+function jobDescriptionText(job: JobCompensationInput) {
+  return (job.contentHtml || job.descriptionHtml || job.description || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&(?:nbsp|#160|#x[aA]0);/g, ' ')
+    .replace(/&(?:ndash|mdash|#8211|#8212);/g, '–')
+    .replace(/&(?:#8377|#x20b9);/gi, '₹')
+    .replace(/\s+/g, ' ');
+}
+
+export function hasConflictingJobSalary(job: JobCompensationInput): boolean {
+  const summary = parseJobSalary(job.salaryMin, job.salaryMax, job.salaryText || job.ctc);
+  if (!summary || summary.unitText !== 'MONTH') return false;
+  const min = summary.minValue ?? summary.value;
+  const max = summary.maxValue ?? summary.value;
+  // Only compare explicit currency amounts in experience-based pay bands.
+  const bands = jobDescriptionText(job).matchAll(
+    /\b\d+(?:\.\d+)?\s*[-–—]\s*\d+(?:\.\d+)?\s*(?:months?|years?)\s*:\s*(?:₹|rs\.?|inr)\s*(\d[\d,]*)/gi
+  );
+  return Array.from(bands, (match) => Number(match[1].replaceAll(',', '')))
+    .some((amount) => (min !== undefined && amount < min) || (max !== undefined && amount > max));
+}
+
+export function getJobExperienceRange(job: { experienceMin?: unknown; experienceMax?: unknown }) {
+  const read = (value: unknown) => {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
+    const amount = Number(value);
+    return Number.isFinite(amount) && amount >= 0 ? amount : undefined;
+  };
+  const min = read(job.experienceMin);
+  const max = read(job.experienceMax);
+  return { min, max, inverted: min !== undefined && max !== undefined && min > max };
+}
+
+export function buildBackendJobPostingJsonLd(job: any): Record<string, any> | null {
   if (job.status && job.status !== 'PUBLISHED') {
     return null;
   }
 
-  if (job.closingDate && new Date(job.closingDate).getTime() < Date.now()) {
+  const deadline = job.closingDate ? new Date(job.closingDate).getTime() : NaN;
+  if (deadline <= Date.now()) {
     return null;
   }
 
   const slug = job.slug || job.jobCode || job.id;
-  const canonicalUrl = `${siteOrigin.replace(/\/+$/, '')}/jobs/${encodeURIComponent(slug)}`;
-  const companyName = job.client?.companyName || 'Orrica Edge Recruitment Solutions';
-  const companyWebsite = job.client?.website || 'https://www.orricaedge.com';
-  const companyLogo = job.client?.logoUrl || `${siteOrigin}/icons/icon-192x192.png`;
-
+  const title = String(job.title || '').trim();
+  const posted = new Date(job.publishedAt || job.createdAt || '').getTime();
+  const description = job.contentHtml || job.descriptionHtml || job.description || '';
   const loc = parseJobLocation(job.location, job.workMode);
-  const salary = parseJobSalary(job.salaryMin, job.salaryMax, job.salaryText);
+  if (!slug || !title || !Number.isFinite(posted) || !jobDescriptionText(job).trim()
+    || (!loc.isRemote && !loc.addressLocality)) return null;
+
+  const companyName = String(job.client?.companyName || job.clientName || '').trim();
+  const isConfidential = !companyName || /^confidential$/i.test(companyName) || job.client?.industry === 'Legacy Recruitment Data';
+  const companyWebsite = job.client?.website?.trim();
+  const companyLogo = job.client?.logoUrl?.trim();
+  const pay = `${job.salaryText || ''} ${jobDescriptionText(job)}`;
+  const salary = job.ctc?.trim() || /\b(?:ctc|cost to company)\b/i.test(pay)
+    || /\b(?:in[- ]hand|take[- ]home|stipend)\b/i.test(job.salaryText || '') || hasConflictingJobSalary(job)
+    ? null : parseJobSalary(job.salaryMin, job.salaryMax, job.salaryText);
   const empType = normalizeEmploymentType(job.employmentType);
 
   const schema: Record<string, any> = {
     '@context': 'https://schema.org',
     '@type': 'JobPosting',
-    title: job.title,
-    description: job.contentHtml || job.descriptionHtml || job.description || `<p>${job.title}</p>`,
+    title,
+    description,
     identifier: {
       '@type': 'PropertyValue',
       name: 'Orrica Edge',
       value: String(job.jobCode || job.id),
     },
-    datePosted: job.publishedAt ? new Date(job.publishedAt).toISOString() : new Date(job.createdAt).toISOString(),
-    ...(job.closingDate ? { validThrough: new Date(job.closingDate).toISOString() } : {}),
+    datePosted: new Date(posted).toISOString(),
+    ...(Number.isFinite(deadline) ? { validThrough: new Date(deadline).toISOString() } : {}),
     employmentType: empType,
     hiringOrganization: {
       '@type': 'Organization',
-      name: companyName,
-      sameAs: companyWebsite,
-      logo: companyLogo,
+      name: isConfidential ? 'confidential' : companyName,
+      ...(!isConfidential && /^https?:\/\//i.test(companyWebsite || '') ? { sameAs: companyWebsite } : {}),
+      ...(!isConfidential && /^https?:\/\//i.test(companyLogo || '') ? { logo: companyLogo } : {}),
     },
     directApply: true,
-    url: canonicalUrl,
+    url: getGoogleJobUrl(slug),
   };
 
   if (loc.isRemote) {
@@ -445,10 +531,11 @@ export function buildBackendJobPostingJsonLd(job: any, siteOrigin = 'https://www
     schema.totalJobOpenings = Number(job.vacancies);
   }
 
-  if (job.experienceMin !== undefined && Number.isFinite(Number(job.experienceMin))) {
+  const experience = getJobExperienceRange(job);
+  if (!experience.inverted && experience.min !== undefined) {
     schema.experienceRequirements = {
       '@type': 'OccupationalExperienceRequirements',
-      monthsOfExperience: Math.round(Number(job.experienceMin) * 12),
+      monthsOfExperience: Math.round(experience.min * 12),
     };
   }
 
