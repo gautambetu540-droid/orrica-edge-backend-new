@@ -613,7 +613,7 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
     // Invalidate every cached jobs-list variant after creation.
     cache.del('jobs:');
 
-    if (newJob.status === 'PUBLISHED') {
+    if (newJob.status === 'PUBLISHED' && (!newJob.closingDate || new Date(newJob.closingDate).getTime() > Date.now())) {
       notifyJobUrlUpdated(newJob.slug);
     }
     sendSuccess(res, { job: newJob }, 'Job created successfully', 201);
@@ -848,9 +848,10 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       cache.del('job:slug:' + updatedJob.slug);
     }
 
-    if (updatedJob.status === 'PUBLISHED') {
+    const expired = updatedJob.closingDate && new Date(updatedJob.closingDate).getTime() <= Date.now();
+    if (updatedJob.status === 'PUBLISHED' && !expired) {
       notifyJobUrlUpdated(updatedJob.slug);
-    } else if (updatedJob.status === 'CLOSED' || updatedJob.status === 'FILLED' || updatedJob.status === 'ARCHIVED') {
+    } else if (existing.status === 'PUBLISHED') {
       notifyJobUrlDeleted(updatedJob.slug);
     }
     sendSuccess(res, { job: updatedJob }, 'Job updated successfully');

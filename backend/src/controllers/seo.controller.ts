@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../prisma/client';
 import { sendSuccess, sendError } from '../utils/response';
-import { publishGoogleIndexingUrl } from '../services/googleIndexing.service';
+import { getGoogleJobUrl, publishGoogleIndexingUrl } from '../services/googleIndexing.service';
 import { buildBackendJobPostingJsonLd } from '../utils/jobPostingSchema';
 import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
 import { findFirestoreJobByLookup, listFirestoreActiveSeoJobs } from '../repositories/firestoreJobClientRepository';
@@ -42,7 +42,7 @@ export const getJobPostingJsonLd = async (req: Request, res: Response, next: Nex
       return;
     }
 
-    const schema = buildBackendJobPostingJsonLd(job, process.env.FRONTEND_URL || 'https://www.orricaedge.com');
+    const schema = buildBackendJobPostingJsonLd(job);
     if (!schema) {
       sendError(res, 'Job is expired or not eligible for active JobPosting schema', 410);
       return;
@@ -70,12 +70,11 @@ export const indexAllActiveJobs = async (req: Request, res: Response, next: Next
           select: { slug: true, jobCode: true, id: true, title: true },
         });
 
-    const baseUrl = process.env.FRONTEND_URL || 'https://www.orricaedge.com';
     const results: Array<{ slug: string; url: string; status: string; error?: string }> = [];
 
     for (const job of jobs) {
       const slug = job.slug || job.jobCode || job.id;
-      const url = `${baseUrl.replace(/\/+$/, '')}/jobs/${slug}`;
+      const url = getGoogleJobUrl(slug);
       try {
         await publishGoogleIndexingUrl(url, 'URL_UPDATED');
         results.push({ slug, url, status: 'submitted' });
@@ -121,11 +120,19 @@ export const indexJobBySlug = async (req: Request, res: Response, next: NextFunc
       return;
     }
 
-    const baseUrl = process.env.FRONTEND_URL || 'https://www.orricaedge.com';
+    if (job.closingDate && new Date(job.closingDate).getTime() <= Date.now()) {
+      sendError(res, 'Active published job not found', 404);
+      return;
+    }
     const targetSlug = job.slug || job.jobCode || job.id;
-    const url = `${baseUrl.replace(/\/+$/, '')}/jobs/${targetSlug}`;
+    const url = getGoogleJobUrl(targetSlug);
 
-    await publishGoogleIndexingUrl(url, 'URL_UPDATED');
+    try {
+      await publishGoogleIndexingUrl(url, 'URL_UPDATED');
+    } catch (error) {
+      sendError(res, error instanceof Error ? error.message : 'Google Indexing API submission failed', 502);
+      return;
+    }
 
     sendSuccess(res, { slug: targetSlug, url, status: 'submitted' }, 'Job submitted to Google Indexing API');
   } catch (err) {
