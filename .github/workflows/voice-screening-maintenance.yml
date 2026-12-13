@@ -1,0 +1,28 @@
+name: Voice screening maintenance
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 */2 * * *'
+permissions: {}
+concurrency:
+  group: voice-screening-maintenance
+  cancel-in-progress: false
+jobs:
+  maintain:
+    if: ${{ vars.VOICE_SCREENING_WORKER_URL != '' }}
+    timeout-minutes: 4
+    runs-on: ubuntu-latest
+    env:
+      WORKER_URL: ${{ vars.VOICE_SCREENING_WORKER_URL }}
+      WORKER_SECRET: ${{ secrets.VOICE_SCREENING_WORKER_SECRET }}
+    steps:
+      - name: Process queue and retention
+        shell: bash
+        run: |
+          test -n "$WORKER_SECRET"
+          case "$WORKER_URL" in
+            https://orrica-edge-backend-new.onrender.com/api/v1/voice-screening/maintenance) ;;
+            *) echo "Configure the approved HTTPS worker endpoint."; exit 1 ;;
+          esac
+          curl --silent --show-error --fail --output /dev/null --max-time 165 \
+            --request POST --header "Authorization: Bearer $WORKER_SECRET" "$WORKER_URL"

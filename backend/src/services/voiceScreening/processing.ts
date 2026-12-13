@@ -1,0 +1,145 @@
+import { randomUUID } from 'node:crypto';
+import { Prisma, type VoiceScreening } from '@prisma/client';
+import { prisma } from '../../prisma/client';
+import { rubricSchema, voiceProcessor } from './config';
+import { readVoiceFile, deleteVoiceFile } from './drive';
+import { ASSESSMENT_INSTRUCTIONS, assessmentSchema } from './assessment';
+import { syncVoiceSheet } from './sheets';
+
+const MAX_ATTEMPTS = 4;
+const ready = ['QUEUED', 'RETRY_SCHEDULED'] as const;
+const nowAvailable = (now: Date): Prisma.VoiceScreeningWhereInput => ({
+  OR: [
+    { status: { in: [...ready] }, availableAt: { lte: now } },
+    { status: 'PROCESSING', lockExpiresAt: { lte: now } },
+  ],
+});
+
+class ProcessorError extends Error {
+  constructor(readonly code: string, readonly retryable = false, readonly delayMs = 0) { super(code); }
+}
+
+async function assess(row: VoiceScreening, processor: NonNullable<ReturnType<typeof voiceProcessor>>) {
+  const rubric = rubricSchema.parse(row.rubric);
+  const bytes = await readVoiceFile(row.driveId!);
+  const response = await fetch(processor.url, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(18_000),
+    headers: {
+      Authorization: `Bearer ${processor.bearer}`, 'Content-Type': 'application/json',
+      'Idempotency-Key': `voice-screening-${row.id}-${row.analysisRevision}`,
+    },
+    body: JSON.stringify({
+      audio: { mimeType: row.mimeType, base64: bytes.toString('base64') },
+      question: row.question, technicalPrompt: row.technicalPrompt, rubric, instructions: ASSESSMENT_INSTRUCTIONS,
+    }),
+  }).catch(() => { throw new ProcessorError('PROCESSOR_UNREACHABLE', true); });
+  if (response.status === 429) {
+    const retrySeconds = Number(response.headers.get('retry-after'));
+    throw new ProcessorError('PROCESSOR_QUOTA', true, Number.isFinite(retrySeconds)
+      ? Math.max(300_000, Math.min(retrySeconds * 1000, 86400_000)) : 300_000);
+  }
+  if (!response.ok) throw new ProcessorError('PROCESSOR_REQUEST_FAILED', response.status >= 500);
+  // Bound output before parsing and persisting it.
+  const stream = response.body?.getReader();
+  if (!stream) throw new ProcessorError('INVALID_ASSESSMENT');
+  let body = '';
+  const decoder = new TextDecoder();
+  try {
+    for (;;) {
+      const { value, done } = await stream.read();
+      if (done) break;
+      body += decoder.decode(value, { stream: true });
+      if (body.length > 60_000) throw new ProcessorError('INVALID_ASSESSMENT');
+    }
+    body += decoder.decode();
+  } finally { await stream.cancel().catch(() => undefined); }
+  let json: unknown;
+  try { json = JSON.parse(body); } catch { throw new ProcessorError('INVALID_ASSESSMENT'); }
+  const result = assessmentSchema(rubric).safeParse(json);
+  if (!result.success || (!row.technicalPrompt && result.data.technical)) throw new ProcessorError('INVALID_ASSESSMENT');
+  return result.data;
+}
+
+async function finish(id: string, lockId: string, action: string, data: Prisma.VoiceScreeningUpdateManyMutationInput) {
+  await prisma.$transaction(async tx => {
+    const result = await tx.voiceScreening.updateMany({
+      where: { id, lockId },
+      data: { ...data, lockId: null, lockExpiresAt: null, sheetDirtyAt: new Date() },
+    });
+    if (result.count) await tx.voiceScreeningEvent.create({ data: { screeningId: id, action } });
+  });
+}
+
+async function expireOne() {
+  const now = new Date();
+  const where: Prisma.VoiceScreeningWhereInput = {
+    driveId: { not: null }, deleteAfter: { lte: now },
+    OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: now } }],
+  };
+  const record = await prisma.voiceScreening.findFirst({ where, orderBy: { deleteAfter: 'asc' } });
+  if (!record?.driveId) return false;
+  const lockId = randomUUID();
+  const claim = await prisma.voiceScreening.updateMany({ where: { ...where, id: record.id },
+    data: { lockId, lockExpiresAt: new Date(now.getTime() + 120_000), status: 'DELETION_PENDING' } });
+  if (!claim.count) return false;
+  try {
+    await deleteVoiceFile(record.driveId);
+    await finish(record.id, lockId, 'AUDIO_DELETED', {
+      status: 'DELETED', driveId: null, audioHash: null, mimeType: null, audioBytes: null,
+      assessment: Prisma.DbNull, recruiterNotes: null, manualScore: null, errorCode: null, availableAt: null,
+    });
+  } catch {
+    await prisma.voiceScreening.updateMany({ where: { id: record.id, lockId }, data: { errorCode: 'DELETION_RETRY' } });
+  }
+  return true;
+}
+
+async function processOne() {
+  const now = new Date();
+  const where: Prisma.VoiceScreeningWhereInput = {
+    ...nowAvailable(now), submittedAt: { not: null }, driveId: { not: null }, deleteAfter: { gt: now },
+  };
+  const row = await prisma.voiceScreening.findFirst({ where, orderBy: { availableAt: 'asc' } });
+  if (!row) return false;
+  const lockId = randomUUID();
+  const claim = await prisma.voiceScreening.updateMany({
+    where: { ...where, id: row.id }, data: { status: 'PROCESSING', lockId,
+      lockExpiresAt: new Date(now.getTime() + 120_000), attempts: { increment: 1 } },
+  });
+  if (!claim.count) return false;
+  try {
+    const processor = voiceProcessor();
+    if (!processor || row.consentVersion !== processor.consentVersion) {
+      await finish(row.id, lockId, 'MANUAL_REVIEW_REQUIRED', { status: 'MANUAL_REVIEW_REQUIRED', errorCode: null });
+      return true;
+    }
+    if (row.attempts >= MAX_ATTEMPTS) throw new ProcessorError('ATTEMPT_LIMIT');
+    const result = await assess(row, processor);
+    const status = result.outcome === 'scored' ? 'ANALYSIS_COMPLETED' : 'MANUAL_REVIEW_REQUIRED';
+    await finish(row.id, lockId, status, { status, assessment: result, errorCode: null });
+  } catch (err) {
+    const error = err instanceof ProcessorError ? err : new ProcessorError('ASSESSMENT_UNAVAILABLE');
+    if (error.retryable && row.attempts + 1 < MAX_ATTEMPTS) {
+      const delay = Math.max(60_000 * 2 ** row.attempts, error.delayMs);
+      await finish(row.id, lockId, 'RETRY_SCHEDULED', { status: 'RETRY_SCHEDULED', availableAt: new Date(Date.now() + delay), errorCode: error.code });
+    } else {
+      await finish(row.id, lockId, 'ANALYSIS_FAILED', { status: 'ANALYSIS_FAILED', errorCode: error.code });
+    }
+  }
+  return true;
+}
+
+let running = false;
+export async function runVoiceMaintenance() {
+  if (running) return { busy: true };
+  running = true;
+  try {
+    let deleted = 0;
+    for (let step = 0; step < 3 && await expireOne(); step++) deleted++;
+    let processed = 0;
+    const limit = voiceProcessor() ? 1 : 12;
+    for (let step = 0; step < limit && await processOne(); step++) processed++;
+    const synced = await syncVoiceSheet().catch(() => null);
+    return { deleted, processed, synced };
+  } finally { running = false; }
+}
