@@ -34,6 +34,7 @@ import interviewRoutes from './routes/interview.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import seoRoutes from './routes/seo.routes';
 import voiceScreeningRoutes, { checkVoiceOrigin } from './routes/voiceScreening.routes';
+import { geminiSmokeHandler } from './services/voiceScreening/geminiSmoke';
 import templateRoutes from './routes/template.routes';
 import migrationRoutes from './routes/migration.routes';
 import universalFormRoutes from './routes/universal-form.routes';
@@ -109,6 +110,7 @@ const generalLimiter = rateLimit({
   },
 });
 app.use('/api/', generalLimiter);
+app.post('/api/v1/voice-screening/internal/synthetic-gemini', geminiSmokeHandler);
 app.use(productionWritePauseMiddleware);
 
 // Body Parsers

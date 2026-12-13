@@ -239,6 +239,19 @@ router.post('/invite', ...staff, run(async (req, res) => {
   return ok(res, inviteResponse(record.id, token, seconds, expiresAt), 201);
 }));
 
+router.get('/recruiters', ...staff, admin, run(async (req, res) => {
+  if (!(await candidateScope(req))) return fail(res, 403, 'Account unavailable');
+  return ok(res, await prisma.user.findMany({
+    where: { OR: [
+      { ownedCandidates: { some: { voiceScreenings: { some: {} } } } },
+      { assignedApplications: { some: { voiceScreenings: { some: {} } } } },
+    ] },
+    select: recruiterFields.select,
+    orderBy: [{ fullName: 'asc' }, { id: 'asc' }],
+    take: 250,
+  }));
+}));
+
 router.get('/records', ...staff, run(async (req, res) => {
   const scope = await candidateScope(req);
   if (!scope) return fail(res, 403, 'Account unavailable');
@@ -246,8 +259,18 @@ router.get('/records', ...staff, run(async (req, res) => {
   const query = String(req.query.q || '').trim().slice(0, 100);
   const status = z.nativeEnum(VoiceScreeningStatus).safeParse(req.query.status);
   if (req.query.status && !status.success) return fail(res, 400, 'Invalid status filter');
+  const recruiter = code.safeParse(req.query.recruiterId);
+  if (req.query.recruiterId && !isAdmin(req)) return fail(res, 403, 'Recruiter filtering is limited to administrators');
+  if (req.query.recruiterId && !recruiter.success) return fail(res, 400, 'Invalid recruiter filter');
   const accessible: Prisma.VoiceScreeningWhereInput = isAdmin(req) ? {} : { candidate: { is: scope } };
-  const where: Prisma.VoiceScreeningWhereInput = { AND: [accessible, status.success ? { status: status.data } : {}, query ? {
+  const recruiterScope: Prisma.VoiceScreeningWhereInput = recruiter.success ? { OR: [
+    { application: { is: { recruiterId: recruiter.data } } },
+    { AND: [
+      { OR: [{ applicationId: null }, { application: { is: { recruiterId: null } } }] },
+      { candidate: { is: { ownerRecruiterId: recruiter.data } } },
+    ] },
+  ] } : {};
+  const where: Prisma.VoiceScreeningWhereInput = { AND: [accessible, recruiterScope, status.success ? { status: status.data } : {}, query ? {
     OR: [{ roleTitle: { contains: query, mode: 'insensitive' } }, { candidate: { is: { OR: [
       { fullName: { contains: query, mode: 'insensitive' } }, { candidateCode: { contains: query, mode: 'insensitive' } }, { phone: { contains: query } },
     ] } } }],
@@ -255,7 +278,7 @@ router.get('/records', ...staff, run(async (req, res) => {
   const [rows, total, groups] = await Promise.all([
     prisma.voiceScreening.findMany({ where, select: rowFields, take: 20, skip: (page - 1) * 20, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }),
     prisma.voiceScreening.count({ where }),
-    prisma.voiceScreening.groupBy({ by: ['status', 'decision'], where: { AND: [accessible, { submittedAt: { not: null } }] }, _count: { _all: true } }),
+    prisma.voiceScreening.groupBy({ by: ['status', 'decision'], where: { AND: [accessible, recruiterScope, { submittedAt: { not: null } }] }, _count: { _all: true } }),
   ]);
   return ok(res, { rows: rows.map(({ assessment, ...row }) => {
     const scores = assessment as { overallScore?: number; technical?: { score?: number } } | null;
