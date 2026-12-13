@@ -23,18 +23,15 @@ const window = 15 * 60_000;
 const publicLimit = rateLimit({ windowMs: window, max: 50, standardHeaders: true, legacyHeaders: false });
 const uploadLimit = rateLimit({ windowMs: window, max: 15, standardHeaders: true, legacyHeaders: false });
 
-router.use((req, res, next) => {
+export const checkVoiceOrigin: RequestHandler = (req, res, next) => {
   res.set({ 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow' });
   if (!voiceEnabled()) { fail(res, 404, 'Voice screening is unavailable'); return; }
   const origin = req.get('origin');
   if (origin && origin !== publicScreeningOrigin()) { fail(res, 403, 'Origin is not permitted'); return; }
   next();
-});
+};
 
-const candidateFields = {
-  id: true, candidateCode: true, fullName: true, phone: true, email: true, experienceYears: true,
-  ownerRecruiter: { select: { id: true, fullName: true } },
-} satisfies Prisma.CandidateSelect;
+const recruiterFields = { select: { id: true, fullName: true } } satisfies Prisma.UserDefaultArgs;
 
 async function candidateScope(req: Request): Promise<Prisma.CandidateWhereInput | null> {
   const actor = await prisma.user.findUnique({
@@ -54,7 +51,7 @@ async function candidateScope(req: Request): Promise<Prisma.CandidateWhereInput 
 const rowFields = {
   id: true, roleTitle: true, status: true, decision: true, manualScore: true, submittedAt: true,
   createdAt: true, expiresAt: true, updatedAt: true, errorCode: true, assessment: true, deleteAfter: true,
-  candidate: { select: { id: true, candidateCode: true, fullName: true, phone: true, isArchived: true, ownerRecruiter: candidateFields.ownerRecruiter } },
+  candidate: { select: { id: true, candidateCode: true, fullName: true, phone: true, isArchived: true, ownerRecruiter: recruiterFields } },
   application: { select: { recruiter: { select: { id: true, fullName: true } } } },
 } satisfies Prisma.VoiceScreeningSelect;
 
@@ -64,17 +61,18 @@ router.get('/public', publicLimit, run(async (req, res) => {
   const record = await prisma.voiceScreening.findUnique({
     where: { tokenHash: hash(token) },
     select: { expiresAt: true, status: true, submittedAt: true, question: true, technicalPrompt: true,
-      seconds: true, roleTitle: true, candidate: { select: { ...candidateFields, isArchived: true } } },
+      seconds: true, roleTitle: true, candidate: { select: { fullName: true, phone: true, relevantExperience: true, experienceYears: true, isArchived: true } } },
   });
   if (!record || record.expiresAt <= new Date() || !record.candidate || record.candidate.isArchived ||
       record.status === 'REVOKED' || record.status === 'DELETED' || record.status === 'DELETION_PENDING') {
     return fail(res, 404, 'This screening link is invalid or expired');
   }
   if (record.submittedAt) return ok(res, { submitted: true });
-  const { fullName, phone, experienceYears } = record.candidate;
+  const { fullName, phone, relevantExperience, experienceYears } = record.candidate;
   const processor = voiceProcessor();
   return ok(res, {
-    fullName, phone, experienceYears, roleTitle: record.roleTitle, question: record.question, technicalPrompt: record.technicalPrompt,
+    fullName, phone, experienceYears: relevantExperience ?? experienceYears, roleTitle: record.roleTitle,
+    question: record.question, technicalPrompt: record.technicalPrompt,
     seconds: record.seconds, maxBytes: voiceLimits().maxBytes, retentionDays: voiceLimits().retentionDays,
     consentVersion: processor?.consentVersion || CONSENT_VERSION,
     processorName: processor?.serviceName,
@@ -353,7 +351,8 @@ router.post('/records/:id/reanalyze', ...staff, admin, run(async (req, res) => {
   if (!record.consentVersion || voiceProcessor()?.consentVersion !== record.consentVersion) return fail(res, 409, 'Approved analysis is unavailable for this recording');
   const updated = await prisma.voiceScreening.updateMany({
     where: { id: record.id, updatedAt: record.updatedAt, status: { in: ['ANALYSIS_COMPLETED', 'MANUAL_REVIEW_REQUIRED', 'ANALYSIS_FAILED'] } },
-    data: { status: 'QUEUED', attempts: 0, analysisRevision: { increment: 1 }, availableAt: new Date(), errorCode: null },
+    data: { status: 'QUEUED', attempts: 0, analysisRevision: { increment: 1 }, availableAt: new Date(), errorCode: null,
+      assessment: Prisma.DbNull, sheetDirtyAt: new Date() },
   });
   if (!updated.count) return fail(res, 409, 'Analysis cannot be rescheduled in this state');
   await prisma.voiceScreeningEvent.create({ data: { screeningId: record.id, action: 'ANALYSIS_REQUESTED', actorId: req.user!.userId } });

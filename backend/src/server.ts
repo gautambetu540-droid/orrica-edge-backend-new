@@ -33,7 +33,7 @@ import adminPortalRoutes from './routes/admin-portal.routes';
 import interviewRoutes from './routes/interview.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import seoRoutes from './routes/seo.routes';
-import voiceScreeningRoutes from './routes/voiceScreening.routes';
+import voiceScreeningRoutes, { checkVoiceOrigin } from './routes/voiceScreening.routes';
 import templateRoutes from './routes/template.routes';
 import migrationRoutes from './routes/migration.routes';
 import universalFormRoutes from './routes/universal-form.routes';
@@ -57,6 +57,7 @@ app.set('trust proxy', 1);
 // Security Middlewares
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cookieParser());
+app.use(['/api/v1/voice-screening', '/api/voice-screening'], checkVoiceOrigin);
 app.use(
   cors({
     origin: (origin, callback) => {

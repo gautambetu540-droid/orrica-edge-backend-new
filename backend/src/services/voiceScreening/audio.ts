@@ -16,13 +16,34 @@ function vint(bytes: Buffer, offset: number, end: number, keepMarker = false) {
   return { value, width, unknown };
 }
 
-function* elements(bytes: Buffer, start: number, end: number) {
+const segmentElements = new Set([0x114d9b74, 0x1549a966, 0x1654ae6b, 0x1f43b675, 0x1c53bb6b, 0x1941a469, 0x1043a770, 0x1254c367]);
+
+function endOfLiveCluster(bytes: Buffer, start: number, end: number) {
+  let offset = start;
+  // Chrome writes streaming clusters without a size. Walk element boundaries
+  // until the next segment-level element, without searching inside audio bytes.
+  while (offset < end) {
+    const id = vint(bytes, offset, end, true);
+    if (segmentElements.has(id.value)) return offset;
+    const size = vint(bytes, offset + id.width, end);
+    if (size.unknown) throw new Error('Invalid live EBML cluster');
+    offset += id.width + size.width + size.value;
+  }
+  return offset;
+}
+
+function* elements(bytes: Buffer, start: number, end: number, insideSegment = false) {
   for (let offset = start; offset < end;) {
     const id = vint(bytes, offset, end, true);
     const size = vint(bytes, offset + id.width, end);
     const data = offset + id.width + size.width;
-    const next = size.unknown ? end : data + size.value;
-    if (next > end || (size.unknown && id.value !== 0x18538067)) throw new Error('Invalid EBML element');
+    let next = data + size.value;
+    if (size.unknown) {
+      if (id.value === 0x18538067 && !insideSegment) next = end;
+      else if (id.value === 0x1f43b675 && insideSegment) next = endOfLiveCluster(bytes, data, end);
+      else throw new Error('Invalid unbounded EBML element');
+    }
+    if (next > end) throw new Error('Invalid EBML element');
     yield { id: id.value, start: data, end: next };
     offset = next;
   }
@@ -43,7 +64,7 @@ function webmDuration(bytes: Buffer) {
       if (![...elements(bytes, root.start, root.end)].some(e => e.id === 0x4282 && bytes.toString('ascii', e.start, e.end) === 'webm')) return null;
     }
     if (root.id !== 0x18538067) continue;
-    for (const part of elements(bytes, root.start, root.end)) {
+    for (const part of elements(bytes, root.start, root.end, true)) {
       if (part.id === 0x1549a966) {
         for (const info of elements(bytes, part.start, part.end)) {
           if (info.id === 0x2ad7b1) timeScale = unsigned(bytes, info.start, info.end);
@@ -174,6 +195,7 @@ export function identifyAudio(bytes: Buffer): AudioType | null {
   const label = (offset: number, length: number) => bytes.toString('ascii', offset, offset + length);
   if (label(0, 4) === 'RIFF' && label(8, 4) === 'WAVE' && bytes.readUInt32LE(4) + 8 === bytes.length) {
     let bytesPerSecond = 0;
+    let blockAlign = 0;
     for (let offset = 12; offset + 8 <= bytes.length;) {
       const size = bytes.readUInt32LE(offset + 4);
       const start = offset + 8;
@@ -181,9 +203,16 @@ export function identifyAudio(bytes: Buffer): AudioType | null {
       if (label(offset, 4) === 'fmt ' && size >= 16) {
         const codec = bytes.readUInt16LE(start);
         if (codec !== 1 && codec !== 3) return null;
+        const channels = bytes.readUInt16LE(start + 2);
+        const sampleRate = bytes.readUInt32LE(start + 4);
         bytesPerSecond = bytes.readUInt32LE(start + 8);
+        blockAlign = bytes.readUInt16LE(start + 12);
+        const bits = bytes.readUInt16LE(start + 14);
+        if (channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 192000 ||
+            ![8, 16, 24, 32, 64].includes(bits) || (codec === 3 && bits !== 32 && bits !== 64) ||
+            blockAlign !== channels * bits / 8 || bytesPerSecond !== sampleRate * blockAlign) return null;
       }
-      if (label(offset, 4) === 'data' && bytesPerSecond > 0 && size > 0) {
+      if (label(offset, 4) === 'data' && bytesPerSecond > 0 && size > 0 && size % blockAlign === 0) {
         return { mime: 'audio/wav', extension: 'wav', seconds: size / bytesPerSecond };
       }
       offset = start + size + (size % 2);

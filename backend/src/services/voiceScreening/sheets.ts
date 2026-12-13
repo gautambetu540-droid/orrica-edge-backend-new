@@ -16,6 +16,14 @@ export async function syncVoiceSheet() {
   if (!dirty.length) return 0;
 
   const token = await driveToken();
+  const sharing = await fetch(`https://www.googleapis.com/drive/v3/files/${spreadsheet}/permissions?fields=nextPageToken,permissions(type)&pageSize=100`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000),
+  });
+  if (!sharing.ok) throw new Error('Voice reporting sheet sharing could not be verified');
+  const access = (await sharing.json()) as { nextPageToken?: string; permissions?: Array<{ type: string }> };
+  if (access.nextPageToken || !access.permissions?.length || access.permissions.some(item => item.type !== 'user' && item.type !== 'group')) {
+    throw new Error('Voice reporting requires an explicitly shared spreadsheet');
+  }
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheet}/values`;
   const sheet = "'Voice Screenings'";
   const request = (path: string, init?: RequestInit) => fetch(url + path, {
