@@ -9,7 +9,7 @@ import { prisma } from '../prisma/client';
 import { authenticateJwt, requireRoles } from '../middlewares/auth.middleware';
 import { identifyAudio } from '../services/voiceScreening/audio';
 import { CONSENT_VERSION, DEFAULT_PROFILES, DEFAULT_RUBRIC, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
-import { readVoiceFile, reserveVoiceFileId, storeVoiceFile } from '../services/voiceScreening/drive';
+import { readVoiceFile, reserveVoiceFileId, storeVoiceFile, provisionProductionVoiceRoot } from '../services/voiceScreening/drive';
 import { UNIVERSAL_QUESTION, UNIVERSAL_CONSENT, universalEnabled, normalizeIndianMobile, publicInput, manualAssessmentSchema, totalManualScore, proficiency } from '../services/voiceScreening/universal';
 import { runVoiceMaintenance, expireOne } from '../services/voiceScreening/processing';
 
@@ -532,6 +532,21 @@ router.delete('/records/:id/audio', ...staff, admin, run(async (req, res) => {
   await expireOne(record.id);
   const latest = await prisma.voiceScreening.findUnique({ where: { id: record.id }, select: { status: true } });
   return latest?.status === 'DELETED' ? ok(res, { deleted: true }) : ok(res, { queued: true }, 202);
+}));
+
+// Deliberate, worker-only setup. Refuse whenever public screening or AI is enabled.
+router.post('/internal/provision-drive-folder', run(async (req, res) => {
+  if (process.env.VOICE_SCREENING_STORAGE_SETUP_APPROVED !== 'true' ||
+      publicScreeningOrigin() !== 'https://www.orricaedge.com' || universalEnabled() || voiceProcessor()) {
+    return fail(res, 404, 'Storage setup unavailable');
+  }
+  const expected = process.env.VOICE_SCREENING_WORKER_SECRET || '';
+  const provided = req.get('authorization')?.match(/^Bearer (.+)$/)?.[1] || '';
+  if (expected.length < 32 || !timingSafeEqual(Buffer.from(hash(expected)), Buffer.from(hash(provided)))) {
+    return fail(res, 401, 'Unauthorized');
+  }
+  const folderId = await provisionProductionVoiceRoot().catch(() => null);
+  return folderId ? ok(res, { folderId, private: true }) : fail(res, 503, 'Private storage setup failed');
 }));
 
 router.post('/maintenance', run(async (req, res) => {
