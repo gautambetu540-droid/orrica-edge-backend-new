@@ -8,7 +8,7 @@ export interface UploadFileResult {
   storageType: 'DRIVE';
 }
 
-async function driveToken(): Promise<string> {
+export async function driveToken(): Promise<string> {
   const { GOOGLE_DRIVE_CLIENT_ID: client_id, GOOGLE_DRIVE_CLIENT_SECRET: client_secret, GOOGLE_DRIVE_REFRESH_TOKEN: refresh_token } = process.env;
   if (!client_id || !client_secret || !refresh_token) throw new Error('Resume storage is not configured');
   const response = await fetch('https://oauth2.googleapis.com/token', {

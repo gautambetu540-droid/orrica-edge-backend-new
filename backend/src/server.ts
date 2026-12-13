@@ -33,6 +33,7 @@ import adminPortalRoutes from './routes/admin-portal.routes';
 import interviewRoutes from './routes/interview.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import seoRoutes from './routes/seo.routes';
+import voiceScreeningRoutes from './routes/voiceScreening.routes';
 import templateRoutes from './routes/template.routes';
 import migrationRoutes from './routes/migration.routes';
 import universalFormRoutes from './routes/universal-form.routes';
@@ -245,6 +246,7 @@ const registerApiRoutes = (prefix: string) => {
   app.use(`${prefix}/interviews`, interviewRoutes);
   app.use(`${prefix}/dashboard`, dashboardRoutes);
   app.use(`${prefix}/seo`, seoRoutes);
+  app.use(`${prefix}/voice-screening`, voiceScreeningRoutes);
   app.use(`${prefix}/email-templates`, templateRoutes);
   app.use(`${prefix}/admin/migrate`, migrationRoutes);
   app.use(`${prefix}/universal-forms`, universalFormRoutes);

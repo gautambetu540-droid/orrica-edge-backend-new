@@ -386,6 +386,7 @@ model Candidate {
   activities          CandidateActivity[]
   timelines           CandidateTimeline[]
   stageTransitions    CandidateStageTransition[]
+  voiceScreenings     VoiceScreening[]
 
   @@index([isArchived])
   @@index([isArchived, archivedAt])
@@ -463,6 +464,7 @@ model Application {
   interviews          Interview[]
   candidateActivities CandidateActivity[]
   candidateTimelines  CandidateTimeline[]
+  voiceScreenings     VoiceScreening[]
 
   @@unique([jobId, candidateId])
   @@index([jobId, stage])
@@ -471,6 +473,99 @@ model Application {
   @@index([recruiterId])
   @@index([teamLeaderId])
   @@map("applications")
+}
+
+enum VoiceScreeningStatus {
+  INVITED
+  UPLOADING
+  QUEUED
+  PROCESSING
+  RETRY_SCHEDULED
+  ANALYSIS_COMPLETED
+  MANUAL_REVIEW_REQUIRED
+  ANALYSIS_FAILED
+  DELETION_PENDING
+  DELETED
+  REVOKED
+}
+
+enum VoiceScreeningDecision {
+  PENDING
+  SHORTLISTED
+  REJECTED
+  NEW_RECORDING_REQUESTED
+}
+
+model VoiceScreeningTemplate {
+  id              String   @id @default(uuid())
+  name            String   @unique
+  question        String   @db.Text
+  technicalPrompt String?  @db.Text
+  seconds         Int      @default(60)
+  rubric          Json
+  minimumScore    Int?
+  updatedAt       DateTime @updatedAt
+
+  @@map("voice_screening_templates")
+}
+
+model VoiceScreening {
+  id              String   @id @default(uuid())
+  candidateId     String?
+  candidate       Candidate? @relation(fields: [candidateId], references: [id], onDelete: SetNull)
+  applicationId   String?
+  application     Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  createdById     String
+  tokenHash       String   @unique
+  expiresAt       DateTime
+  roleTitle       String
+  question        String   @db.Text
+  technicalPrompt String?  @db.Text
+  seconds         Int
+  rubric          Json
+  minimumScore    Int?
+  status          VoiceScreeningStatus @default(INVITED)
+  driveId         String?  @unique
+  mimeType        String?
+  audioHash       String?
+  audioBytes      Int?
+  consentVersion  String?
+  consentedAt     DateTime?
+  submittedAt     DateTime?
+  deleteAfter     DateTime?
+  attempts        Int      @default(0)
+  analysisRevision Int     @default(1)
+  availableAt     DateTime?
+  lockId          String?
+  lockExpiresAt   DateTime?
+  assessment      Json?
+  decision        VoiceScreeningDecision @default(PENDING)
+  manualScore     Int?
+  recruiterNotes  String?  @db.Text
+  errorCode       String?
+  sheetDirtyAt    DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  events          VoiceScreeningEvent[]
+
+  @@index([candidateId, createdAt])
+  @@index([status, availableAt])
+  @@index([status, lockExpiresAt])
+  @@index([deleteAfter])
+  @@index([sheetDirtyAt])
+  @@map("voice_screenings")
+}
+
+model VoiceScreeningEvent {
+  id          String   @id @default(uuid())
+  screeningId String
+  screening   VoiceScreening @relation(fields: [screeningId], references: [id], onDelete: Cascade)
+  actorId     String?
+  action      String
+  createdAt   DateTime @default(now())
+
+  @@index([screeningId, createdAt])
+  @@map("voice_screening_events")
 }
 
 model CandidateTimeline {
