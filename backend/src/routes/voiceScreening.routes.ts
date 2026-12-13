@@ -11,7 +11,7 @@ import { identifyAudio } from '../services/voiceScreening/audio';
 import { CONSENT_VERSION, DEFAULT_PROFILES, DEFAULT_RUBRIC, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
 import { readVoiceFile, reserveVoiceFileId, storeVoiceFile } from '../services/voiceScreening/drive';
 import { UNIVERSAL_QUESTION, UNIVERSAL_CONSENT, universalEnabled, normalizeIndianMobile, publicInput, manualAssessmentSchema, totalManualScore, proficiency } from '../services/voiceScreening/universal';
-import { runVoiceMaintenance } from '../services/voiceScreening/processing';
+import { runVoiceMaintenance, expireOne } from '../services/voiceScreening/processing';
 
 const router = Router();
 const staff = [authenticateJwt, requireRoles('ADMIN', 'SUPER_ADMIN', 'RECRUITER', 'FREELANCE_RECRUITER')];
@@ -83,7 +83,7 @@ router.get('/public', publicLimit, run(async (req, res) => {
 }));
 
 const multipart: RequestHandler = (req, res, next) => {
-  const upload = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: voiceLimits().maxBytes, fields: 5, parts: 6, fieldSize: 256 } }).single('audio');
+  const upload = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: voiceLimits().maxBytes, fields: 5, parts: 8, fieldSize: 256 } }).single('audio');
   upload(req, res, (error) => {
     if (!error) { next(); return; }
     fail(res, error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE' ? 413 : 400, 'Upload a single audio file within the indicated size limit');
@@ -528,7 +528,10 @@ router.delete('/records/:id/audio', ...staff, admin, run(async (req, res) => {
   });
   if (!updated.count) return fail(res, 409, 'The recording is being processed. Try again shortly.');
   await prisma.voiceScreeningEvent.create({ data: { screeningId: record.id, action: 'DELETION_REQUESTED', actorId: req.user!.userId } });
-  return ok(res, { queued: true }, 202);
+  // Attempt only this explicitly selected recording. The scheduled worker retries any failure.
+  await expireOne(record.id);
+  const latest = await prisma.voiceScreening.findUnique({ where: { id: record.id }, select: { status: true } });
+  return latest?.status === 'DELETED' ? ok(res, { deleted: true }) : ok(res, { queued: true }, 202);
 }));
 
 router.post('/maintenance', run(async (req, res) => {

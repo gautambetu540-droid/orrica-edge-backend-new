@@ -70,10 +70,10 @@ async function finish(id: string, lockId: string, action: string, data: Prisma.V
   });
 }
 
-async function expireOne() {
+export async function expireOne(screeningId?: string) {
   const now = new Date();
   const where: Prisma.VoiceScreeningWhereInput = {
-    driveId: { not: null }, deleteAfter: { lte: now },
+    ...(screeningId ? { id: screeningId } : {}), driveId: { not: null }, deleteAfter: { lte: now },
     OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: now } }],
   };
   const record = await prisma.voiceScreening.findFirst({ where, orderBy: { deleteAfter: 'asc' } });
