@@ -63,6 +63,30 @@ async function findOrCreateFolder(token: string, parent: string, name: string): 
   }
 }
 
+// A dedicated, private app-created folder is visible to the existing drive.file OAuth scope.
+export async function provisionProductionVoiceRoot() {
+  const token = await driveToken();
+  const name = 'Orrica Edge Voice Screenings Production';
+  const appProperties = { ...scopeTag, purpose: 'production-root' };
+  const params = new URLSearchParams({
+    q: "name = '" + name + "' and mimeType = '" + folderMime + "' and trashed = false and appProperties has { key='purpose' and value='production-root' } and appProperties has { key='orricaArea' and value='voice-screening' }",
+    fields: 'files(id,mimeType,ownedByMe,shared,trashed,appProperties)',
+    pageSize: '10',
+  });
+  const listed = await request(token, `${drive}/files?${params}`);
+  if (!listed.ok) throw new Error('Voice root lookup failed');
+  const matches = (await listed.json() as { files?: DriveMetadata[] }).files || [];
+  if (matches.length > 1) throw new Error('Multiple dedicated voice roots found; operator selection required');
+  if (matches.length === 1) return fileId(requirePrivate(matches[0]).id);
+  const created = await request(token, `${drive}/files?fields=id,mimeType,ownedByMe,shared,trashed,appProperties`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, mimeType: folderMime, appProperties }),
+  });
+  if (!created.ok) throw new Error('Voice root creation failed');
+  return fileId(requirePrivate(await created.json() as DriveMetadata).id);
+}
+
 export async function reserveVoiceFileId() {
   const response = await request(await driveToken(), `${drive}/files/generateIds?count=1&space=drive`);
   if (!response.ok) throw new Error('Voice storage unavailable');
