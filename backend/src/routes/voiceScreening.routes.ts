@@ -4,12 +4,14 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { Prisma, VoiceScreeningDecision, VoiceScreeningStatus } from '@prisma/client';
 import { z } from 'zod';
+import { generateCandidateCode } from '../utils/codeGenerators';
 import { prisma } from '../prisma/client';
 import { authenticateJwt, requireRoles } from '../middlewares/auth.middleware';
 import { identifyAudio } from '../services/voiceScreening/audio';
-import { CONSENT_VERSION, DEFAULT_PROFILES, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
+import { CONSENT_VERSION, DEFAULT_PROFILES, DEFAULT_RUBRIC, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
 import { readVoiceFile, reserveVoiceFileId, storeVoiceFile } from '../services/voiceScreening/drive';
-import { runVoiceMaintenance } from '../services/voiceScreening/processing';
+import { UNIVERSAL_QUESTION, UNIVERSAL_CONSENT, universalEnabled, normalizeIndianMobile, publicInput, manualAssessmentSchema, totalManualScore, proficiency } from '../services/voiceScreening/universal';
+import { runVoiceMaintenance, expireOne } from '../services/voiceScreening/processing';
 
 const router = Router();
 const staff = [authenticateJwt, requireRoles('ADMIN', 'SUPER_ADMIN', 'RECRUITER', 'FREELANCE_RECRUITER')];
@@ -51,7 +53,8 @@ async function candidateScope(req: Request): Promise<Prisma.CandidateWhereInput 
 const rowFields = {
   id: true, roleTitle: true, status: true, decision: true, manualScore: true, submittedAt: true,
   createdAt: true, expiresAt: true, updatedAt: true, errorCode: true, assessment: true, deleteAfter: true,
-  candidate: { select: { id: true, candidateCode: true, fullName: true, phone: true, isArchived: true, ownerRecruiter: recruiterFields } },
+  publicName: true, publicPhone: true, publicLocation: true, recordingSeconds: true, assignedRecruiterId: true, manualAssessment: true,
+  candidate: { select: { id: true, candidateCode: true, fullName: true, phone: true, currentLocation: true, location: true, isArchived: true, ownerRecruiter: recruiterFields } },
   application: { select: { recruiter: { select: { id: true, fullName: true } } } },
 } satisfies Prisma.VoiceScreeningSelect;
 
@@ -80,7 +83,7 @@ router.get('/public', publicLimit, run(async (req, res) => {
 }));
 
 const multipart: RequestHandler = (req, res, next) => {
-  const upload = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: voiceLimits().maxBytes, fields: 2, parts: 4, fieldSize: 120 } }).single('audio');
+  const upload = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: voiceLimits().maxBytes, fields: 5, parts: 8, fieldSize: 256 } }).single('audio');
   upload(req, res, (error) => {
     if (!error) { next(); return; }
     fail(res, error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE' ? 413 : 400, 'Upload a single audio file within the indicated size limit');
@@ -113,14 +116,62 @@ const checkInvite: RequestHandler = (req, res, next) => {
   }).catch(next);
 };
 
-router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(async (req, res) => {
+router.get('/universal', publicLimit, run(async (_req, res) => {
+  if (!universalEnabled() || voiceLimits().maxSeconds < 180) return fail(res, 404, 'Public screening is unavailable');
+  return ok(res, { question: UNIVERSAL_QUESTION, seconds: 180, minSeconds: 60, maxBytes: voiceLimits().maxBytes,
+    retentionDays: voiceLimits().retentionDays, consentVersion: UNIVERSAL_CONSENT });
+}));
+
+const universalGate: RequestHandler = (req, res, next) => {
+  if (!universalEnabled() || voiceLimits().maxSeconds < 180) { fail(res, 404, 'Public screening is unavailable'); return; }
+  if (req.get('origin') !== publicScreeningOrigin()) { fail(res, 403, 'Origin is not permitted'); return; }
+  next();
+};
+const universalClaim = run(async (req, res) => {
+  const parsed = publicInput.safeParse(req.body);
+  const audio = req.file?.buffer && identifyAudio(req.file.buffer);
+  if (!parsed.success || !audio?.seconds || audio.seconds < 60 || audio.seconds > 181) {
+    return fail(res, 422, 'Enter valid details, consent and an audio recording of 60–180 seconds');
+  }
+  const data = parsed.data;
+  const tokenHash = hash('universal:' + data.submissionKey);
+  const duplicateKey = hash(data.phone + ':' + new Date().toISOString().slice(0, 10));
+  let record = await prisma.voiceScreening.findUnique({ where: { tokenHash }, include: { candidate: { select: { isArchived: true } } } });
+  if (!record) {
+    try {
+      record = await prisma.voiceScreening.create({
+        data: { createdById: 'PUBLIC', tokenHash, publicName: data.fullName, publicPhone: data.phone,
+          publicLocation: data.location, publicDuplicateKey: duplicateKey, expiresAt: new Date(Date.now() + 72 * 3600_000),
+          question: UNIVERSAL_QUESTION, roleTitle: 'General Screening', seconds: 180, rubric: DEFAULT_RUBRIC,
+          recordingSeconds: Math.round(audio.seconds), audioHash: hash(req.file!.buffer),
+          events: { create: { action: 'PUBLIC_UPLOAD_STARTED' } } },
+        include: { candidate: { select: { isArchived: true } } },
+      });
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      record = await prisma.voiceScreening.findUnique({ where: { tokenHash }, include: { candidate: { select: { isArchived: true } } } });
+    }
+  }
+  if (!record || record.publicPhone !== data.phone || record.publicName !== data.fullName ||
+      record.publicLocation !== data.location || (record.audioHash && record.audioHash !== hash(req.file!.buffer))) {
+    return fail(res, 409, 'A screening for this mobile number has already been started today. Contact our recruitment team if you need help.');
+  }
+  if (record.submittedAt) return ok(res, { submitted: true });
+  if (record.expiresAt <= new Date() || !['INVITED','UPLOADING'].includes(record.status)) return fail(res, 409, 'This submission has expired');
+  res.locals.voice = record;
+  return submitRecording(req, res);
+});
+router.post('/universal', universalGate, uploadLimit, capacity, multipart, universalClaim);
+router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(submitRecording));
+
+async function submitRecording(req: Request, res: Response) {
   const record = res.locals.voice as Prisma.VoiceScreeningGetPayload<{ include: { candidate: { select: { isArchived: true } } } }>;
   const file = req.file;
-  const processor = voiceProcessor();
-  const consentVersion = processor?.consentVersion || CONSENT_VERSION;
+  const processor = record.publicPhone ? null : voiceProcessor();
+  const consentVersion = record.publicPhone ? UNIVERSAL_CONSENT : processor?.consentVersion || CONSENT_VERSION;
   if (req.body?.consent !== consentVersion || !file?.buffer) return fail(res, 400, 'Consent and an audio recording are required');
   const audio = identifyAudio(file.buffer);
-  if (!audio || (audio.seconds !== undefined && (audio.seconds < 0.35 || audio.seconds > record.seconds + 1))) {
+  if (!audio || (audio.seconds !== undefined && (audio.seconds < (record.publicPhone ? 60 : 0.35) || audio.seconds > record.seconds + 1))) {
     return fail(res, 422, 'Upload a valid audio recording within the allowed duration');
   }
   const digest = hash(file.buffer);
@@ -136,7 +187,7 @@ router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(async 
   const claim = await prisma.voiceScreening.updateMany({
     where: { id: record.id, expiresAt: { gt: now }, submittedAt: null, status: { in: ['INVITED', 'UPLOADING'] },
       OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: now } }], audioHash: record.audioHash },
-    data: { driveId, audioHash: digest, audioBytes: file.size, mimeType: audio.mime, status: 'UPLOADING', lockId,
+    data: { driveId, audioHash: digest, audioBytes: file.size, recordingSeconds: audio.seconds == null ? null : Math.round(audio.seconds), mimeType: audio.mime, status: 'UPLOADING', lockId,
       lockExpiresAt: new Date(now.getTime() + 180_000), consentVersion, consentedAt: now,
       deleteAfter: record.deleteAfter || new Date(now.getTime() + voiceLimits().retentionDays * 86400_000) },
   });
@@ -146,7 +197,7 @@ router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(async 
   }
   res.setTimeout(100_000);
   try {
-    await storeVoiceFile(driveId, record.candidateId!, record.createdAt, file.buffer, audio, digest);
+    await storeVoiceFile(driveId, record.publicPhone ? record.id : record.candidateId!, record.createdAt, file.buffer, audio, digest);
     const submittedAt = new Date();
     await prisma.$transaction(async (tx) => {
       const changed = await tx.voiceScreening.updateMany({
@@ -162,7 +213,7 @@ router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(async 
     await prisma.voiceScreening.updateMany({ where: { id: record.id, lockId }, data: { lockId: null, lockExpiresAt: null } }).catch(() => undefined);
     return fail(res, 503, 'Recording storage is temporarily unavailable. Keep your recording and retry.');
   }
-}));
+}
 
 const inputTemplate = z.object({
   name: z.string().trim().min(2).max(100), question: z.string().trim().min(10).max(1000),
@@ -242,7 +293,8 @@ router.post('/invite', ...staff, run(async (req, res) => {
 router.get('/recruiters', ...staff, admin, run(async (req, res) => {
   if (!(await candidateScope(req))) return fail(res, 403, 'Account unavailable');
   return ok(res, await prisma.user.findMany({
-    where: { OR: [
+    where: { isActive: true, OR: [
+      { role: { in: ['RECRUITER', 'FREELANCE_RECRUITER'] } },
       { ownedCandidates: { some: { voiceScreenings: { some: {} } } } },
       { assignedApplications: { some: { voiceScreenings: { some: {} } } } },
     ] },
@@ -262,27 +314,42 @@ router.get('/records', ...staff, run(async (req, res) => {
   const recruiter = code.safeParse(req.query.recruiterId);
   if (req.query.recruiterId && !isAdmin(req)) return fail(res, 403, 'Recruiter filtering is limited to administrators');
   if (req.query.recruiterId && !recruiter.success) return fail(res, 400, 'Invalid recruiter filter');
-  const accessible: Prisma.VoiceScreeningWhereInput = isAdmin(req) ? {} : { candidate: { is: scope } };
+  const accessible: Prisma.VoiceScreeningWhereInput = isAdmin(req) ? {} : { OR: [{ publicPhone: null, candidate: { is: scope } }, { assignedRecruiterId: req.user!.userId }] };
   const recruiterScope: Prisma.VoiceScreeningWhereInput = recruiter.success ? { OR: [
+    { assignedRecruiterId: recruiter.data },
     { application: { is: { recruiterId: recruiter.data } } },
     { AND: [
       { OR: [{ applicationId: null }, { application: { is: { recruiterId: null } } }] },
       { candidate: { is: { ownerRecruiterId: recruiter.data } } },
     ] },
   ] } : {};
-  const where: Prisma.VoiceScreeningWhereInput = { AND: [accessible, recruiterScope, status.success ? { status: status.data } : {}, query ? {
-    OR: [{ roleTitle: { contains: query, mode: 'insensitive' } }, { candidate: { is: { OR: [
-      { fullName: { contains: query, mode: 'insensitive' } }, { candidateCode: { contains: query, mode: 'insensitive' } }, { phone: { contains: query } },
+  const dateRange = z.object({ from: z.string().date().optional(), to: z.string().date().optional(),
+    minScore: z.coerce.number().int().min(0).max(100).optional(), maxScore: z.coerce.number().int().min(0).max(100).optional(),
+    sort: z.enum(['newest','oldest','score']).default('newest') }).safeParse({
+      from: req.query.from || undefined, to: req.query.to || undefined, minScore: req.query.minScore || undefined,
+      maxScore: req.query.maxScore || undefined, sort: req.query.sort || undefined,
+    });
+  if (!dateRange.success) return fail(res, 400, 'Invalid date or score filter');
+  const filters = dateRange.data;
+  const submittedAt = { ...(filters.from ? { gte: new Date(filters.from + 'T00:00:00Z') } : {}),
+    ...(filters.to ? { lt: new Date(new Date(filters.to + 'T00:00:00Z').getTime() + 86400_000) } : {}) };
+  const manualScore = { ...(filters.minScore != null ? { gte: filters.minScore } : {}), ...(filters.maxScore != null ? { lte: filters.maxScore } : {}) };
+  const where: Prisma.VoiceScreeningWhereInput = { AND: [accessible,
+    Object.keys(submittedAt).length ? { submittedAt } : {}, Object.keys(manualScore).length ? { manualScore } : {}, { OR: [{ publicPhone: null }, { submittedAt: { not: null } }] }, recruiterScope, status.success ? { status: status.data } : {}, query ? {
+    OR: [{ publicName: { contains: query, mode: 'insensitive' } }, { publicPhone: { contains: query } }, { publicLocation: { contains: query, mode: 'insensitive' } }, { roleTitle: { contains: query, mode: 'insensitive' } }, { candidate: { is: { OR: [
+      { currentLocation: { contains: query, mode: 'insensitive' } }, { fullName: { contains: query, mode: 'insensitive' } }, { candidateCode: { contains: query, mode: 'insensitive' } }, { phone: { contains: query } },
     ] } } }],
   } : {}] };
   const [rows, total, groups] = await Promise.all([
-    prisma.voiceScreening.findMany({ where, select: rowFields, take: 20, skip: (page - 1) * 20, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }),
+    prisma.voiceScreening.findMany({ where, select: rowFields, take: 20, skip: (page - 1) * 20, orderBy: filters.sort === 'score' ? [{ manualScore: { sort: 'desc', nulls: 'last' } }, { id: 'desc' }] : [{ createdAt: filters.sort === 'oldest' ? 'asc' : 'desc' }, { id: 'desc' }] }),
     prisma.voiceScreening.count({ where }),
     prisma.voiceScreening.groupBy({ by: ['status', 'decision'], where: { AND: [accessible, recruiterScope, { submittedAt: { not: null } }] }, _count: { _all: true } }),
   ]);
+  const assignedIds = [...new Set(rows.flatMap(row => row.assignedRecruiterId ? [row.assignedRecruiterId] : []))];
+  const assignedUsers = assignedIds.length ? await prisma.user.findMany({ where: { id: { in: assignedIds } }, select: recruiterFields.select }) : [];
   return ok(res, { rows: rows.map(({ assessment, ...row }) => {
     const scores = assessment as { overallScore?: number; technical?: { score?: number } } | null;
-    return { ...row, englishScore: scores?.overallScore, technicalScore: scores?.technical?.score };
+    return { ...row, assignedRecruiter: assignedUsers.find(user => user.id === row.assignedRecruiterId), englishScore: row.manualScore ?? scores?.overallScore, proficiency: proficiency(row.manualScore ?? scores?.overallScore), technicalScore: scores?.technical?.score };
   }),
     total, page, pageSize: 20, groups });
 }));
@@ -292,7 +359,7 @@ async function staffRecord(req: Request) {
   const id = z.string().uuid().safeParse(req.params.id);
   if (!scope || !id.success) return null;
   return prisma.voiceScreening.findFirst({
-    where: { id: id.data, ...(isAdmin(req) ? {} : { candidate: { is: scope } }) },
+    where: { id: id.data, ...(isAdmin(req) ? {} : { OR: [{ publicPhone: null, candidate: { is: scope } }, { assignedRecruiterId: req.user!.userId }] }) },
     select: { ...rowFields, driveId: true, mimeType: true, lockExpiresAt: true, lockId: true, candidateId: true, consentVersion: true,
       applicationId: true, question: true, technicalPrompt: true, seconds: true, rubric: true, minimumScore: true,
       recruiterNotes: true, events: { select: { id: true, action: true, createdAt: true }, orderBy: { createdAt: 'desc' }, take: 50 } },
@@ -303,7 +370,7 @@ router.get('/records/:id', ...staff, run(async (req, res) => {
   const record = await staffRecord(req);
   if (!record) return fail(res, 404, 'Screening not found');
   const { driveId, lockId, lockExpiresAt, consentVersion, ...safe } = record;
-  const audioAvailable = Boolean(driveId && record.submittedAt && record.deleteAfter && record.deleteAfter > new Date() && record.status !== 'DELETION_PENDING');
+  const audioAvailable = Boolean(driveId && record.submittedAt && record.deleteAfter && record.deleteAfter > new Date() && !['DELETION_PENDING','DELETED'].includes(record.status));
   return ok(res, { ...safe, audioAvailable,
     canReanalyze: isAdmin(req) && audioAvailable && Boolean(consentVersion && voiceProcessor()?.consentVersion === consentVersion) });
 }));
@@ -325,6 +392,8 @@ router.get('/records/:id/audio', ...staff, run(async (req, res) => {
 const reviewInput = z.object({
   decision: z.nativeEnum(VoiceScreeningDecision),
   manualScore: z.number().int().min(0).max(100).nullable(),
+  manualAssessment: manualAssessmentSchema.optional(),
+  markManualReview: z.boolean().optional(),
   recruiterNotes: z.string().trim().max(3000).nullable(),
   updatedAt: z.string().datetime(),
 }).strict();
@@ -334,11 +403,12 @@ router.patch('/records/:id/review', ...staff, run(async (req, res) => {
   const input = reviewInput.safeParse(req.body);
   if (!record) return fail(res, 404, 'Screening not found');
   if (!input.success || !record.submittedAt || ['DELETED','DELETION_PENDING'].includes(record.status)) return fail(res, 400, 'Invalid review');
-  const { updatedAt, ...data } = input.data;
+  const { updatedAt, manualAssessment, markManualReview, ...data } = input.data;
+  if (manualAssessment) data.manualScore = totalManualScore(manualAssessment.scores);
   const changed = await prisma.$transaction(async tx => {
     const result = await tx.voiceScreening.updateMany({
       where: { id: record.id, updatedAt: new Date(updatedAt) },
-      data: { ...data, sheetDirtyAt: new Date() },
+      data: { ...data, ...(manualAssessment ? { manualAssessment } : {}), ...(markManualReview ? { status: 'MANUAL_REVIEW_REQUIRED' as const } : manualAssessment ? { status: 'ANALYSIS_COMPLETED' as const } : {}), sheetDirtyAt: new Date() },
     });
     if (result.count) await tx.voiceScreeningEvent.create({ data: { screeningId: record.id, action: `REVIEW_${data.decision}`, actorId: req.user!.userId } });
     return result.count;
@@ -346,9 +416,76 @@ router.patch('/records/:id/review', ...staff, run(async (req, res) => {
   return changed ? ok(res, { saved: true }) : fail(res, 409, 'This screening changed. Reload it before saving your review.');
 }));
 
+router.patch('/records/:id/assign', ...staff, admin, run(async (req, res) => {
+  const record = await staffRecord(req);
+  const input = z.object({ recruiterId: z.string().uuid().nullable() }).strict().safeParse(req.body);
+  if (!record?.submittedAt || !input.success || ['DELETED','DELETION_PENDING'].includes(record.status)) return fail(res, 400, 'Invalid assignment');
+  if (input.data.recruiterId && !await prisma.user.findFirst({ where: { id: input.data.recruiterId, isActive: true, role: { in: ['RECRUITER','FREELANCE_RECRUITER'] } } })) return fail(res, 404, 'Active recruiter not found');
+  await prisma.$transaction(async tx => {
+    await tx.voiceScreening.update({ where: { id: record.id }, data: { assignedRecruiterId: input.data.recruiterId } });
+    await tx.voiceScreeningEvent.create({ data: { screeningId: record.id, actorId: req.user!.userId, action: 'RECRUITER_ASSIGNED' } });
+  });
+  return ok(res, { saved: true });
+}));
+
+router.get('/records/:id/ats-matches', ...staff, admin, run(async (req, res) => {
+  const record = await staffRecord(req);
+  if (!record?.publicPhone) return fail(res, 404, 'Public screening not found');
+  const matches = await prisma.$queryRaw<Array<{ id: string; fullName: string; candidateCode: string }>>`
+    SELECT id, "fullName", "candidateCode" FROM candidates WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = ${record.publicPhone} LIMIT 20`;
+  return ok(res, matches);
+}));
+
+router.post('/records/:id/link', ...staff, admin, run(async (req, res) => {
+  const record = await staffRecord(req);
+  const input = z.object({ candidateId: z.string().uuid() }).strict().safeParse(req.body);
+  if (!record?.submittedAt || !record.publicPhone || !input.success || record.candidateId || ['DELETED','DELETION_PENDING'].includes(record.status)) return fail(res, 400, 'Invalid candidate link');
+  const candidate = await prisma.candidate.findUnique({ where: { id: input.data.candidateId }, select: { phone: true, isArchived: true } });
+  if (!candidate || candidate.isArchived || normalizeIndianMobile(candidate.phone) !== record.publicPhone) return fail(res, 409, 'Candidate mobile does not match');
+  const changed = await prisma.$transaction(async tx => {
+    const updated = await tx.voiceScreening.updateMany({ where: { id: record.id, candidateId: null }, data: { candidateId: input.data.candidateId } });
+    if (updated.count) await tx.voiceScreeningEvent.create({ data: { screeningId: record.id, actorId: req.user!.userId, action: 'ATS_LINKED' } });
+    return updated.count;
+  });
+  return changed ? ok(res, { saved: true }) : fail(res, 409, 'Screening already linked');
+}));
+
+router.post('/records/:id/convert', ...staff, admin, run(async (req, res) => {
+  const record = await staffRecord(req);
+  const input = z.object({ email: z.string().trim().email().max(254) }).strict().safeParse(req.body);
+  if (!record?.submittedAt || !record.publicPhone || !record.publicName || record.candidateId ||
+      ['DELETED','DELETION_PENDING'].includes(record.status) || !input.success) return fail(res, 400, 'Enter the candidate’s real email and choose an unlinked screening');
+  const normalized = record.publicPhone;
+  const email = input.data.email.toLowerCase();
+  try {
+    const candidate = await prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'voice-convert:' + normalized}))`;
+      const current = await tx.voiceScreening.findUnique({ where: { id: record.id }, select: { candidateId: true, status: true } });
+      if (!current || current.candidateId || ['DELETED','DELETION_PENDING'].includes(current.status)) return null;
+      const matches = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM candidates WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = ${normalized} OR lower(email) = ${email} LIMIT 1`;
+      if (matches.length) return null;
+      const candidateCode = await generateCandidateCode(tx);
+      const created = await tx.candidate.create({ data: {
+        candidateCode, fullName: record.publicName!, name: record.publicName!, phone: normalized, email,
+        currentLocation: record.publicLocation, location: record.publicLocation || '', source: 'Voice Screening',
+        createdById: req.user!.userId, ownerRecruiterId: record.assignedRecruiterId,
+      }, select: { id: true, candidateCode: true } });
+      const changed = await tx.voiceScreening.updateMany({ where: { id: record.id, candidateId: null, status: { notIn: ['DELETED','DELETION_PENDING'] } }, data: { candidateId: created.id } });
+      if (!changed.count) throw new Error('SCREENING_CHANGED');
+      await tx.voiceScreeningEvent.create({ data: { screeningId: record.id, actorId: req.user!.userId, action: 'ATS_CONVERTED' } });
+      return created;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    return candidate ? ok(res, candidate, 201) : fail(res, 409, 'An ATS candidate already exists or this screening was linked. Use the matching workflow.');
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && ['P2002','P2034'].includes(error.code)) return fail(res, 409, 'A matching candidate or concurrent change exists. Refresh and link instead.');
+    throw error;
+  }
+}));
+
 router.post('/records/:id/reissue', ...staff, run(async (req, res) => {
   const record = await staffRecord(req);
-  if (!record?.candidateId || record.candidate?.isArchived) return fail(res, 404, 'Active candidate not found');
+  if (!record?.candidateId || record.publicPhone || record.candidate?.isArchived) return fail(res, 404, 'Active candidate not found');
   if (record.lockExpiresAt && record.lockExpiresAt > new Date()) return fail(res, 409, 'Wait for processing to complete');
   const token = inviteToken();
   const expiresAt = new Date(Date.now() + 72 * 3600_000);
@@ -391,7 +528,10 @@ router.delete('/records/:id/audio', ...staff, admin, run(async (req, res) => {
   });
   if (!updated.count) return fail(res, 409, 'The recording is being processed. Try again shortly.');
   await prisma.voiceScreeningEvent.create({ data: { screeningId: record.id, action: 'DELETION_REQUESTED', actorId: req.user!.userId } });
-  return ok(res, { queued: true }, 202);
+  // Attempt only this explicitly selected recording. The scheduled worker retries any failure.
+  await expireOne(record.id);
+  const latest = await prisma.voiceScreening.findUnique({ where: { id: record.id }, select: { status: true } });
+  return latest?.status === 'DELETED' ? ok(res, { deleted: true }) : ok(res, { queued: true }, 202);
 }));
 
 router.post('/maintenance', run(async (req, res) => {

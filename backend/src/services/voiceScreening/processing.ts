@@ -70,10 +70,10 @@ async function finish(id: string, lockId: string, action: string, data: Prisma.V
   });
 }
 
-async function expireOne() {
+export async function expireOne(screeningId?: string) {
   const now = new Date();
   const where: Prisma.VoiceScreeningWhereInput = {
-    driveId: { not: null }, deleteAfter: { lte: now },
+    ...(screeningId ? { id: screeningId } : {}), driveId: { not: null }, deleteAfter: { lte: now },
     OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: now } }],
   };
   const record = await prisma.voiceScreening.findFirst({ where, orderBy: { deleteAfter: 'asc' } });
@@ -86,7 +86,7 @@ async function expireOne() {
     await deleteVoiceFile(record.driveId);
     await finish(record.id, lockId, 'AUDIO_DELETED', {
       status: 'DELETED', driveId: null, audioHash: null, mimeType: null, audioBytes: null,
-      assessment: Prisma.DbNull, recruiterNotes: null, manualScore: null, errorCode: null, availableAt: null,
+      assessment: Prisma.DbNull, manualAssessment: Prisma.DbNull, recruiterNotes: null, manualScore: null, publicName: null, publicPhone: null, publicLocation: null, publicDuplicateKey: null, errorCode: null, availableAt: null,
     });
   } catch {
     await prisma.voiceScreening.updateMany({ where: { id: record.id, lockId }, data: { errorCode: 'DELETION_RETRY' } });
@@ -134,12 +134,19 @@ export async function runVoiceMaintenance() {
   if (running) return { busy: true };
   running = true;
   try {
+    // Public forms that were abandoned before acquiring a Drive ID may contain contact data.
+    // Never delete ATS records; redact only expired, unsubmitted public screening metadata.
+    const abandoned = await prisma.voiceScreening.updateMany({
+      where: { publicPhone: { not: null }, submittedAt: null, driveId: null, expiresAt: { lte: new Date() } },
+      data: { status: 'DELETED', publicName: null, publicPhone: null, publicLocation: null, publicDuplicateKey: null, audioHash: null },
+    });
     let deleted = 0;
     for (let step = 0; step < 3 && await expireOne(); step++) deleted++;
     let processed = 0;
     const limit = voiceProcessor() ? 1 : 12;
     for (let step = 0; step < limit && await processOne(); step++) processed++;
     const synced = await syncVoiceSheet().catch(() => null);
-    return { deleted, processed, synced };
+    const deletionBacklog = await prisma.voiceScreening.count({ where: { driveId: { not: null }, deleteAfter: { lte: new Date() } } });
+    return { deleted, processed, synced, abandoned: abandoned.count, deletionBacklog };
   } finally { running = false; }
 }

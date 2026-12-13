@@ -516,6 +516,13 @@ model VoiceScreening {
   applicationId   String?
   application     Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
   createdById     String
+  publicName      String?
+  publicPhone     String?
+  publicLocation  String?
+  publicDuplicateKey String? @unique
+  recordingSeconds Int?
+  assignedRecruiterId String?
+  manualAssessment Json?
   tokenHash       String   @unique
   expiresAt       DateTime
   roleTitle       String
@@ -549,6 +556,9 @@ model VoiceScreening {
   events          VoiceScreeningEvent[]
 
   @@index([candidateId, createdAt])
+  @@index([assignedRecruiterId, submittedAt])
+  @@index([publicPhone])
+  @@index([submittedAt])
   @@index([status, availableAt])
   @@index([status, lockExpiresAt])
   @@index([deleteAfter])
