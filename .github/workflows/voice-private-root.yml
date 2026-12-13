@@ -1,0 +1,18 @@
+name: Provision approved private voice root
+on:
+  push:
+    branches: [ops/voice-private-root-20261214]
+    paths: ['.github/workflows/voice-private-root.yml']
+permissions: {}
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify private production root
+        env:
+          WORKER_SECRET: ${{ secrets.VOICE_SCREENING_WORKER_SECRET }}
+        run: |
+          set -euo pipefail
+          test -n "$WORKER_SECRET"
+          curl -fsS --max-time 120 -X POST -H "Authorization: Bearer $WORKER_SECRET" https://orrica-edge-backend-new.onrender.com/api/v1/voice-screening/internal/provision-drive-folder | jq -er '.data | select(.private == true) | .folderId | select(test("^[A-Za-z0-9_-]{12,100}$"))'
