@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { normalizeIndianMobile, publicInput, UNIVERSAL_CONSENT, manualAssessmentSchema, totalManualScore, proficiency } from '../services/voiceScreening/universal';
+assert.equal(normalizeIndianMobile('+91 98765 43210'), '9876543210');
+assert.equal(normalizeIndianMobile('09876543210'), '9876543210');
+assert.equal(normalizeIndianMobile('1234567890'), null);
+assert.equal(normalizeIndianMobile('abc9876543210'), null);
+const details = { fullName: 'Synthetic QA', phone: '9876543210', location: 'QA City', consent: UNIVERSAL_CONSENT, submissionKey: '8dd5972f-3bfb-49b7-a25f-f9e7d151567a' };
+assert.equal(publicInput.safeParse(details).success, true);
+assert.equal(publicInput.safeParse({ ...details, consent: 'no' }).success, false);
+assert.equal(publicInput.safeParse({ ...details, phone: 'invalid' }).success, false);
+const scores = { fluency: 25, grammar: 20, intelligibility: 20, vocabulary: 15, sentenceFormation: 10, clarity: 10 };
+assert.equal(manualAssessmentSchema.safeParse({ scores, strengths: '', improvements: '' }).success, true);
+assert.equal(manualAssessmentSchema.safeParse({ scores: { ...scores, fluency: 26 }, strengths: '', improvements: '' }).success, false);
+assert.equal(totalManualScore(scores), 100);
+assert.deepEqual([90, 80, 70, 60, 59].map(proficiency), ['Excellent', 'Very Good', 'Good', 'Average', 'Needs Improvement']);
+console.log('Universal input, manual rubric and proficiency checks passed');
