@@ -15,7 +15,16 @@ export async function syncVoiceSheet() {
   });
   if (!dirty.length) return 0;
 
-  const token = await driveToken();
+  const credentials = {
+    client_id: process.env.VOICE_SCREENING_SHEETS_CLIENT_ID,
+    client_secret: process.env.VOICE_SCREENING_SHEETS_CLIENT_SECRET,
+    refresh_token: process.env.VOICE_SCREENING_SHEETS_REFRESH_TOKEN,
+  };
+  const separateAuthorization = Object.values(credentials).some(Boolean);
+  if (separateAuthorization && Object.values(credentials).some(value => !value?.trim())) {
+    throw new Error('Dedicated voice reporting OAuth configuration is incomplete');
+  }
+  const token = await driveToken(separateAuthorization ? credentials : undefined);
   const sharing = await fetch(`https://www.googleapis.com/drive/v3/files/${spreadsheet}/permissions?fields=nextPageToken,permissions(type)&pageSize=100`, {
     headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000),
   });
