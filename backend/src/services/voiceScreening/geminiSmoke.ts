@@ -13,7 +13,7 @@ const object = (properties: Record<string, unknown>, nullable = false) => ({
   type: nullable ? ['object', 'null'] : 'object',
   properties, required: Object.keys(properties), additionalProperties: false,
 });
-const schema = object({
+export const geminiResponseSchema = object({
   outcome: enumOf('scored', 'inconclusive'),
   overallScore: nullableScore,
   scores: object(Object.fromEntries(Object.entries(DEFAULT_RUBRIC).map(([name, maximum]) =>
@@ -45,7 +45,7 @@ export async function runGeminiSyntheticSmoke(apiKey: string) {
           { text: 'Question: Describe how you would update a customer about a delayed order. Evaluate the attached synthetic response. Return technical as null. Use the exact words you hear for the transcript.' },
           { inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } },
         ] }],
-        generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema, maxOutputTokens: 3072 },
+        generationConfig: { responseMimeType: 'application/json', responseJsonSchema: geminiResponseSchema, maxOutputTokens: 3072 },
       }),
     });
     if (!response.ok) return { ok: false, code: 'GEMINI_HTTP_ERROR', providerStatus: response.status };

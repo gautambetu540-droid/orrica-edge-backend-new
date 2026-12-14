@@ -8,7 +8,7 @@ import { generateCandidateCode } from '../utils/codeGenerators';
 import { prisma } from '../prisma/client';
 import { authenticateJwt, requireRoles } from '../middlewares/auth.middleware';
 import { identifyAudio } from '../services/voiceScreening/audio';
-import { CONSENT_VERSION, DEFAULT_PROFILES, DEFAULT_RUBRIC, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
+import { geminiReview, CONSENT_VERSION, DEFAULT_PROFILES, DEFAULT_RUBRIC, hash, inviteToken, publicScreeningOrigin, rubricSchema, validToken, voiceEnabled, voiceLimits, voiceProcessor } from '../services/voiceScreening/config';
 import { readVoiceFile, reserveVoiceFileId, storeVoiceFile, provisionProductionVoiceRoot } from '../services/voiceScreening/drive';
 import { UNIVERSAL_QUESTION, UNIVERSAL_CONSENT, universalEnabled, normalizeIndianMobile, publicInput, manualAssessmentSchema, totalManualScore, proficiency } from '../services/voiceScreening/universal';
 import { runVoiceMaintenance, expireOne } from '../services/voiceScreening/processing';
@@ -119,7 +119,7 @@ const checkInvite: RequestHandler = (req, res, next) => {
 router.get('/universal', publicLimit, run(async (_req, res) => {
   if (!universalEnabled() || voiceLimits().maxSeconds < 180) return fail(res, 404, 'Public screening is unavailable');
   return ok(res, { question: UNIVERSAL_QUESTION, seconds: 180, minSeconds: 60, maxBytes: voiceLimits().maxBytes,
-    retentionDays: voiceLimits().retentionDays, consentVersion: UNIVERSAL_CONSENT });
+    retentionDays: voiceLimits().retentionDays, consentVersion: UNIVERSAL_CONSENT, geminiConsentVersion: geminiReview()?.consentVersion });
 }));
 
 const universalGate: RequestHandler = (req, res, next) => {
@@ -128,7 +128,9 @@ const universalGate: RequestHandler = (req, res, next) => {
   next();
 };
 const universalClaim = run(async (req, res) => {
-  const parsed = publicInput.safeParse(req.body);
+  const approved = geminiReview();
+  const optedIn = approved && req.body?.consent === approved.consentVersion;
+  const parsed = (optedIn ? publicInput.extend({ consent: z.literal(approved.consentVersion) }) : publicInput).safeParse(req.body);
   const audio = req.file?.buffer && identifyAudio(req.file.buffer);
   if (!parsed.success || !audio?.seconds || audio.seconds < 60 || audio.seconds > 181) {
     return fail(res, 422, 'Enter valid details, consent and an audio recording of 60–180 seconds');
@@ -167,8 +169,11 @@ router.post('/public', uploadLimit, checkInvite, capacity, multipart, run(submit
 async function submitRecording(req: Request, res: Response) {
   const record = res.locals.voice as Prisma.VoiceScreeningGetPayload<{ include: { candidate: { select: { isArchived: true } } } }>;
   const file = req.file;
-  const processor = record.publicPhone ? null : voiceProcessor();
-  const consentVersion = record.publicPhone ? UNIVERSAL_CONSENT : processor?.consentVersion || CONSENT_VERSION;
+  const approved = geminiReview();
+  const processor = record.publicPhone
+    ? (approved && req.body?.consent === approved.consentVersion ? approved : null)
+    : voiceProcessor();
+  const consentVersion = processor?.consentVersion || (record.publicPhone ? UNIVERSAL_CONSENT : CONSENT_VERSION);
   if (req.body?.consent !== consentVersion || !file?.buffer) return fail(res, 400, 'Consent and an audio recording are required');
   const audio = identifyAudio(file.buffer);
   if (!audio || (audio.seconds !== undefined && (audio.seconds < (record.publicPhone ? 60 : 0.35) || audio.seconds > record.seconds + 1))) {
@@ -372,7 +377,7 @@ router.get('/records/:id', ...staff, run(async (req, res) => {
   const { driveId, lockId, lockExpiresAt, consentVersion, ...safe } = record;
   const audioAvailable = Boolean(driveId && record.submittedAt && record.deleteAfter && record.deleteAfter > new Date() && !['DELETION_PENDING','DELETED'].includes(record.status));
   return ok(res, { ...safe, audioAvailable,
-    canReanalyze: isAdmin(req) && audioAvailable && Boolean(consentVersion && voiceProcessor()?.consentVersion === consentVersion) });
+    canReanalyze: isAdmin(req) && audioAvailable && Boolean(consentVersion && (record.publicPhone ? geminiReview() : voiceProcessor())?.consentVersion === consentVersion) });
 }));
 
 router.get('/records/:id/audio', ...staff, run(async (req, res) => {
@@ -508,7 +513,7 @@ router.post('/records/:id/reissue', ...staff, run(async (req, res) => {
 router.post('/records/:id/reanalyze', ...staff, admin, run(async (req, res) => {
   const record = await staffRecord(req);
   if (!record?.submittedAt || !record.driveId || !record.deleteAfter || record.deleteAfter <= new Date()) return fail(res, 404, 'Recording unavailable');
-  if (!record.consentVersion || voiceProcessor()?.consentVersion !== record.consentVersion) return fail(res, 409, 'Approved analysis is unavailable for this recording');
+  if (!record.consentVersion || (record.publicPhone ? geminiReview() : voiceProcessor())?.consentVersion !== record.consentVersion) return fail(res, 409, 'Approved analysis is unavailable for this recording');
   const updated = await prisma.voiceScreening.updateMany({
     where: { id: record.id, updatedAt: record.updatedAt, status: { in: ['ANALYSIS_COMPLETED', 'MANUAL_REVIEW_REQUIRED', 'ANALYSIS_FAILED'] } },
     data: { status: 'QUEUED', attempts: 0, analysisRevision: { increment: 1 }, availableAt: new Date(), errorCode: null,

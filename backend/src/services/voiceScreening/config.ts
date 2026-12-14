@@ -47,7 +47,21 @@ export const voiceEnabled = () => process.env.VOICE_SCREENING_ENABLED === 'true'
   (process.env.NODE_ENV !== 'production' || (process.env.JWT_ACCESS_SECRET?.length || 0) >= 32) &&
   (process.env.DATA_STORE_MODE || 'postgres').trim().toLowerCase() === 'postgres';
 
+// Separate credentials: never fall back to the unpaid diagnostic key.
+export function geminiReview() {
+  const bearer = process.env.VOICE_SCREENING_GEMINI_REVIEW_KEY?.trim();
+  if (process.env.VOICE_SCREENING_AI_ENABLED !== 'true' ||
+      process.env.VOICE_SCREENING_APPROVED_PROCESSOR !== 'gemini-paid' ||
+      process.env.VOICE_SCREENING_GEMINI_PRIVACY_APPROVED !== 'true' ||
+      !bearer || bearer === process.env.GEMINI_API_KEY?.trim()) return null;
+  const model = 'gemini-3.5-flash-lite';
+  return { gemini: true as const, serviceName: 'Google Gemini', bearer,
+    consentVersion: 'universal-gemini-adult-optin-v1-' + model,
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent' };
+}
+
 export function voiceProcessor() {
+  if (process.env.VOICE_SCREENING_APPROVED_PROCESSOR === 'gemini-paid') return null;
   if (process.env.VOICE_SCREENING_AI_ENABLED !== 'true') return null;
   const serviceName = process.env.VOICE_SCREENING_APPROVED_PROCESSOR?.trim();
   const bearer = process.env.VOICE_SCREENING_AI_TOKEN?.trim();
