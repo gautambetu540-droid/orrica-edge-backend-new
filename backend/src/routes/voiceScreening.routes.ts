@@ -127,6 +127,14 @@ const universalGate: RequestHandler = (req, res, next) => {
   if (req.get('origin') !== publicScreeningOrigin()) { fail(res, 403, 'Origin is not permitted'); return; }
   next();
 };
+// Scoped to one screening, not an ATS account or a public lookup token.
+function receiptFor(record: { id: string; publicName: string | null }, submittedAt: Date) {
+  if (!record.publicName) return undefined;
+  const id = record.id.toUpperCase();
+  return { name: record.publicName, submittedAt,
+    candidateRef: 'OE-C-' + id.slice(-12), assessmentRef: 'OE-VS-' + id.slice(0, 13) };
+}
+
 const universalClaim = run(async (req, res) => {
   const approved = geminiReview();
   const optedIn = approved && req.body?.consent === approved.consentVersion;
@@ -158,7 +166,7 @@ const universalClaim = run(async (req, res) => {
       record.publicLocation !== data.location || (record.audioHash && record.audioHash !== hash(req.file!.buffer))) {
     return fail(res, 409, 'A screening for this mobile number has already been started today. Contact our recruitment team if you need help.');
   }
-  if (record.submittedAt) return ok(res, { submitted: true });
+  if (record.submittedAt) return ok(res, { submitted: true, receipt: receiptFor(record, record.submittedAt) });
   if (record.expiresAt <= new Date() || !['INVITED','UPLOADING'].includes(record.status)) return fail(res, 409, 'This submission has expired');
   res.locals.voice = record;
   return submitRecording(req, res);
@@ -198,7 +206,7 @@ async function submitRecording(req: Request, res: Response) {
   });
   if (claim.count !== 1) {
     const latest = await prisma.voiceScreening.findUnique({ where: { id: record.id }, select: { submittedAt: true } });
-    return latest?.submittedAt ? ok(res, { submitted: true }) : fail(res, 409, 'Submission in progress. Retry with the same recording.');
+    return latest?.submittedAt ? ok(res, { submitted: true, receipt: receiptFor(record, latest.submittedAt) }) : fail(res, 409, 'Submission in progress. Retry with the same recording.');
   }
   res.setTimeout(100_000);
   try {
@@ -213,7 +221,7 @@ async function submitRecording(req: Request, res: Response) {
       if (changed.count !== 1) throw new Error('Voice submission lease changed');
       await tx.voiceScreeningEvent.create({ data: { screeningId: record.id, action: 'SUBMITTED' } });
     });
-    return ok(res, { submitted: true }, 201);
+    return ok(res, { submitted: true, receipt: receiptFor(record, submittedAt) }, 201);
   } catch {
     await prisma.voiceScreening.updateMany({ where: { id: record.id, lockId }, data: { lockId: null, lockExpiresAt: null } }).catch(() => undefined);
     return fail(res, 503, 'Recording storage is temporarily unavailable. Keep your recording and retry.');
@@ -341,7 +349,10 @@ router.get('/records', ...staff, run(async (req, res) => {
   const manualScore = { ...(filters.minScore != null ? { gte: filters.minScore } : {}), ...(filters.maxScore != null ? { lte: filters.maxScore } : {}) };
   const where: Prisma.VoiceScreeningWhereInput = { AND: [accessible,
     Object.keys(submittedAt).length ? { submittedAt } : {}, Object.keys(manualScore).length ? { manualScore } : {}, { OR: [{ publicPhone: null }, { submittedAt: { not: null } }] }, recruiterScope, status.success ? { status: status.data } : {}, query ? {
-    OR: [{ publicName: { contains: query, mode: 'insensitive' } }, { publicPhone: { contains: query } }, { publicLocation: { contains: query, mode: 'insensitive' } }, { roleTitle: { contains: query, mode: 'insensitive' } }, { candidate: { is: { OR: [
+    OR: [
+      ...(/^OE-VS-[0-9a-f]{8}-[0-9a-f]{4}$/i.test(query) ? [{ id: { startsWith: query.slice(6).toLowerCase() } }] : []),
+      ...(/^OE-C-[0-9a-f]{12}$/i.test(query) ? [{ id: { endsWith: query.slice(5).toLowerCase() } }] : []),
+      { publicName: { contains: query, mode: 'insensitive' } }, { publicPhone: { contains: query } }, { publicLocation: { contains: query, mode: 'insensitive' } }, { roleTitle: { contains: query, mode: 'insensitive' } }, { candidate: { is: { OR: [
       { currentLocation: { contains: query, mode: 'insensitive' } }, { fullName: { contains: query, mode: 'insensitive' } }, { candidateCode: { contains: query, mode: 'insensitive' } }, { phone: { contains: query } },
     ] } } }],
   } : {}] };
@@ -354,7 +365,7 @@ router.get('/records', ...staff, run(async (req, res) => {
   const assignedUsers = assignedIds.length ? await prisma.user.findMany({ where: { id: { in: assignedIds } }, select: recruiterFields.select }) : [];
   return ok(res, { rows: rows.map(({ assessment, ...row }) => {
     const scores = assessment as { overallScore?: number; technical?: { score?: number } } | null;
-    return { ...row, assignedRecruiter: assignedUsers.find(user => user.id === row.assignedRecruiterId), englishScore: row.manualScore ?? scores?.overallScore, proficiency: proficiency(row.manualScore ?? scores?.overallScore), technicalScore: scores?.technical?.score };
+    return { ...row, receipt: row.submittedAt ? receiptFor(row, row.submittedAt) : undefined, assignedRecruiter: assignedUsers.find(user => user.id === row.assignedRecruiterId), englishScore: row.manualScore ?? scores?.overallScore, proficiency: proficiency(row.manualScore ?? scores?.overallScore), technicalScore: scores?.technical?.score };
   }),
     total, page, pageSize: 20, groups });
 }));
@@ -376,7 +387,7 @@ router.get('/records/:id', ...staff, run(async (req, res) => {
   if (!record) return fail(res, 404, 'Screening not found');
   const { driveId, lockId, lockExpiresAt, consentVersion, ...safe } = record;
   const audioAvailable = Boolean(driveId && record.submittedAt && record.deleteAfter && record.deleteAfter > new Date() && !['DELETION_PENDING','DELETED'].includes(record.status));
-  return ok(res, { ...safe, audioAvailable,
+  return ok(res, { ...safe, audioAvailable, receipt: record.submittedAt ? receiptFor(record, record.submittedAt) : undefined,
     canReanalyze: isAdmin(req) && audioAvailable && Boolean(consentVersion && (record.publicPhone ? geminiReview() : voiceProcessor())?.consentVersion === consentVersion) });
 }));
 
