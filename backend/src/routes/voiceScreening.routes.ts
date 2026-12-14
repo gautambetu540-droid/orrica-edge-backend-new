@@ -116,10 +116,19 @@ const checkInvite: RequestHandler = (req, res, next) => {
   }).catch(next);
 };
 
+// Local review never authorizes an external processing job.
+const LOCAL_CONSENT = 'voice-local-gemini-nano-adult-optin-v1';
+function publicReviewConsent(input: unknown, approved: ReturnType<typeof geminiReview>) {
+  if (approved && input === approved.consentVersion) return approved.consentVersion;
+  if (!approved && input === LOCAL_CONSENT) return LOCAL_CONSENT;
+  return UNIVERSAL_CONSENT;
+}
+
 router.get('/universal', publicLimit, run(async (_req, res) => {
   if (!universalEnabled() || voiceLimits().maxSeconds < 180) return fail(res, 404, 'Public screening is unavailable');
   return ok(res, { question: UNIVERSAL_QUESTION, seconds: 180, minSeconds: 60, maxBytes: voiceLimits().maxBytes,
-    retentionDays: voiceLimits().retentionDays, consentVersion: UNIVERSAL_CONSENT, geminiConsentVersion: geminiReview()?.consentVersion });
+    retentionDays: voiceLimits().retentionDays, consentVersion: UNIVERSAL_CONSENT, geminiConsentVersion: geminiReview()?.consentVersion,
+    localConsentVersion: geminiReview() ? undefined : LOCAL_CONSENT });
 }));
 
 const universalGate: RequestHandler = (req, res, next) => {
@@ -137,8 +146,8 @@ function receiptFor(record: { id: string; publicName: string | null }, submitted
 
 const universalClaim = run(async (req, res) => {
   const approved = geminiReview();
-  const optedIn = approved && req.body?.consent === approved.consentVersion;
-  const parsed = (optedIn ? publicInput.extend({ consent: z.literal(approved.consentVersion) }) : publicInput).safeParse(req.body);
+  const requestedConsent = publicReviewConsent(req.body?.consent, approved);
+  const parsed = publicInput.extend({ consent: z.literal(requestedConsent) }).safeParse(req.body);
   const audio = req.file?.buffer && identifyAudio(req.file.buffer);
   if (!parsed.success || !audio?.seconds || audio.seconds < 60 || audio.seconds > 181) {
     return fail(res, 422, 'Enter valid details, consent and an audio recording of 60–180 seconds');
@@ -181,7 +190,7 @@ async function submitRecording(req: Request, res: Response) {
   const processor = record.publicPhone
     ? (approved && req.body?.consent === approved.consentVersion ? approved : null)
     : voiceProcessor();
-  const consentVersion = processor?.consentVersion || (record.publicPhone ? UNIVERSAL_CONSENT : CONSENT_VERSION);
+  const consentVersion = processor?.consentVersion || (record.publicPhone ? publicReviewConsent(req.body?.consent, approved) : CONSENT_VERSION);
   if (req.body?.consent !== consentVersion || !file?.buffer) return fail(res, 400, 'Consent and an audio recording are required');
   const audio = identifyAudio(file.buffer);
   if (!audio || (audio.seconds !== undefined && (audio.seconds < (record.publicPhone ? 60 : 0.35) || audio.seconds > record.seconds + 1))) {
@@ -388,6 +397,7 @@ router.get('/records/:id', ...staff, run(async (req, res) => {
   const { driveId, lockId, lockExpiresAt, consentVersion, ...safe } = record;
   const audioAvailable = Boolean(driveId && record.submittedAt && record.deleteAfter && record.deleteAfter > new Date() && !['DELETION_PENDING','DELETED'].includes(record.status));
   return ok(res, { ...safe, audioAvailable, receipt: record.submittedAt ? receiptFor(record, record.submittedAt) : undefined,
+    localReviewAllowed: audioAvailable && Boolean(record.publicPhone) && consentVersion === LOCAL_CONSENT,
     canReanalyze: isAdmin(req) && audioAvailable && Boolean(consentVersion && (record.publicPhone ? geminiReview() : voiceProcessor())?.consentVersion === consentVersion) });
 }));
 
