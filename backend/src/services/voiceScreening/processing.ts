@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma, type VoiceScreening } from '@prisma/client';
 import { prisma } from '../../prisma/client';
-import { rubricSchema, voiceProcessor } from './config';
+import { geminiResponseSchema } from './geminiSmoke';
+import { UNIVERSAL_QUESTION } from './universal';
+import { geminiReview, rubricSchema, voiceProcessor } from './config';
 import { readVoiceFile, deleteVoiceFile } from './drive';
 import { ASSESSMENT_INSTRUCTIONS, assessmentSchema } from './assessment';
 import { syncVoiceSheet } from './sheets';
@@ -19,10 +21,27 @@ class ProcessorError extends Error {
   constructor(readonly code: string, readonly retryable = false, readonly delayMs = 0) { super(code); }
 }
 
-async function assess(row: VoiceScreening, processor: NonNullable<ReturnType<typeof voiceProcessor>>) {
+export async function assess(row: VoiceScreening, processor: NonNullable<ReturnType<typeof voiceProcessor> | ReturnType<typeof geminiReview>>, readAudio: typeof readVoiceFile = readVoiceFile) {
   const rubric = rubricSchema.parse(row.rubric);
-  const bytes = await readVoiceFile(row.driveId!);
-  const response = await fetch(processor.url, {
+  const native = 'gemini' in processor;
+  if (native && (row.createdById !== 'PUBLIC' || row.question !== UNIVERSAL_QUESTION ||
+      row.technicalPrompt || !row.consentedAt || row.consentVersion !== processor.consentVersion)) {
+    throw new ProcessorError('CONSENT_MISMATCH');
+  }
+  const bytes = await readAudio(row.driveId!);
+  const response = await fetch(processor.url, native ? {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(40_000),
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': processor.bearer },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: ASSESSMENT_INSTRUCTIONS }] },
+      contents: [{ role: 'user', parts: [
+        { text: JSON.stringify({ question: UNIVERSAL_QUESTION, maximumScores: rubric,
+          instructions: 'Sum the categories for overallScore. Use null technical. Score clarity only from observable speech. Give evidence for corrections. Do not guess or rank candidates.' }) },
+        { inlineData: { mimeType: row.mimeType, data: bytes.toString('base64') } },
+      ] }],
+      generationConfig: { responseMimeType: 'application/json', responseJsonSchema: geminiResponseSchema, maxOutputTokens: 4096 },
+    }),
+  } : {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(18_000),
     headers: {
       Authorization: `Bearer ${processor.bearer}`, 'Content-Type': 'application/json',
@@ -55,9 +74,20 @@ async function assess(row: VoiceScreening, processor: NonNullable<ReturnType<typ
   } finally { await stream.cancel().catch(() => undefined); }
   let json: unknown;
   try { json = JSON.parse(body); } catch { throw new ProcessorError('INVALID_ASSESSMENT'); }
+  if (native) json = parseGeminiReview(json);
   const result = assessmentSchema(rubric).safeParse(json);
   if (!result.success || (!row.technicalPrompt && result.data.technical)) throw new ProcessorError('INVALID_ASSESSMENT');
   return result.data;
+}
+
+export function parseGeminiReview(value: unknown): unknown {
+  const body = value as { candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string; thought?: boolean }> } }> };
+  try {
+    const candidate = body?.candidates?.[0];
+    const raw = candidate?.content?.parts?.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+    if (candidate?.finishReason === 'STOP' && raw && raw.length <= 30000) return JSON.parse(raw);
+  } catch { /* fail closed */ }
+  throw new ProcessorError('INVALID_ASSESSMENT');
 }
 
 async function finish(id: string, lockId: string, action: string, data: Prisma.VoiceScreeningUpdateManyMutationInput) {
@@ -108,7 +138,7 @@ async function processOne() {
   });
   if (!claim.count) return false;
   try {
-    const processor = voiceProcessor();
+    const processor = row.createdById === 'PUBLIC' ? geminiReview() : voiceProcessor();
     if (!processor || row.consentVersion !== processor.consentVersion) {
       await finish(row.id, lockId, 'MANUAL_REVIEW_REQUIRED', { status: 'MANUAL_REVIEW_REQUIRED', errorCode: null });
       return true;
@@ -123,7 +153,7 @@ async function processOne() {
       const delay = Math.max(60_000 * 2 ** row.attempts, error.delayMs);
       await finish(row.id, lockId, 'RETRY_SCHEDULED', { status: 'RETRY_SCHEDULED', availableAt: new Date(Date.now() + delay), errorCode: error.code });
     } else {
-      await finish(row.id, lockId, 'ANALYSIS_FAILED', { status: 'ANALYSIS_FAILED', errorCode: error.code });
+      await finish(row.id, lockId, 'ANALYSIS_FAILED', { status: row.createdById === 'PUBLIC' ? 'MANUAL_REVIEW_REQUIRED' : 'ANALYSIS_FAILED', errorCode: error.code });
     }
   }
   return true;
@@ -143,7 +173,7 @@ export async function runVoiceMaintenance() {
     let deleted = 0;
     for (let step = 0; step < 3 && await expireOne(); step++) deleted++;
     let processed = 0;
-    const limit = voiceProcessor() ? 1 : 12;
+    const limit = (voiceProcessor() || geminiReview()) ? 1 : 12;
     for (let step = 0; step < limit && await processOne(); step++) processed++;
     const synced = await syncVoiceSheet().catch(() => null);
     const deletionBacklog = await prisma.voiceScreening.count({ where: { driveId: { not: null }, deleteAfter: { lte: new Date() } } });
