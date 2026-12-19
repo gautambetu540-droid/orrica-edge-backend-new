@@ -66,6 +66,7 @@ const parseSalaryRange = (value: unknown): { min: number; max: number } | null =
 
   const text = value.replace(/,/g, '').trim();
 
+  if (/variable|incentive/i.test(text)) return null;
   const numbers = text.match(/\d+(?:\.\d+)?/g);
 
   if (!numbers || numbers.length < 2) return null;
@@ -371,6 +372,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
           experienceMin: true,
           experienceMax: true,
           salaryText: true,
+          salaryMin: true, salaryMax: true,
           vacancies: true,
           skills: true,
           contentHtml: true,
