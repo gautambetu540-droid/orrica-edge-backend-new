@@ -66,7 +66,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
     const job: any = useFirestore
       ? await findFirestorePublishedJobById(data.jobId)
       : await prisma.job.findUnique({
-          where: { id: data.jobId, status: 'PUBLISHED' },
+          where: { id: data.jobId, status: 'PUBLISHED', OR: [{ closingDate: null }, { closingDate: { gt: new Date() } }] },
           select: {
             id: true,
             status: true,

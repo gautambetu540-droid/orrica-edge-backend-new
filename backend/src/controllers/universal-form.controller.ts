@@ -516,7 +516,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
 
     // 2. Job Resolution (Optional / Graceful: handle invalid, inactive, deleted gracefully)
     const rawJobId = String(body.jobId || body.targetJobId || req.query.jobId || req.query.targetJobId || '').trim();
-    let targetJob: { id: string; title: string; status: string } | null = null;
+    let targetJob: { id: string; title: string; status: string; closingDate?: Date | null } | null = null;
     let jobNotice: string | null = null;
 
     if (rawJobId) {
@@ -531,9 +531,12 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
                   { slug: { equals: rawJobId, mode: 'insensitive' } },
                 ],
               },
-              select: { id: true, title: true, status: true },
+              select: { id: true, title: true, status: true, closingDate: true },
             });
 
+        if (targetJob?.closingDate && new Date(targetJob.closingDate).getTime() <= Date.now()) {
+          targetJob = null;
+        }
         if (!targetJob) {
           jobNotice = `Referenced job "${rawJobId}" is no longer available. Candidate registered under general talent pool.`;
           console.log(`[UNIVERSAL FORM] ${jobNotice}`);

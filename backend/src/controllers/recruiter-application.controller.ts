@@ -132,6 +132,7 @@ export const getRecruiterApplications = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    res.setHeader('Cache-Control', 'private, no-store');
     const { status, search, page = '1', limit = '20' } = req.query;
 
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
@@ -190,7 +191,7 @@ export const getRecruiterApplications = async (
         where,
         skip,
         take: limitNum,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       }),
       prisma.recruiterApplication.groupBy({
         by: ['status'],

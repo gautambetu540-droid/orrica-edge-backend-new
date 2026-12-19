@@ -2736,6 +2736,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
             id: true,
             title: true,
             status: true,
+            closingDate: true,
           },
         });
 
@@ -2744,7 +2745,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
       return;
     }
 
-    if (String(job.status).toUpperCase() !== 'PUBLISHED') {
+    if (String(job.status).toUpperCase() !== 'PUBLISHED' || (job.closingDate && new Date(job.closingDate).getTime() <= Date.now())) {
       sendError(res, 'This job is not currently open for candidate submissions.', 400);
       return;
     }
