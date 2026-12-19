@@ -284,7 +284,8 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
     const cacheKey = `jobs:${scope}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
     const cachedData = cache.get(cacheKey);
-    if (cachedData) {
+    if (cachedData && (isStaff || !(cachedData as any).jobs?.some((job: any) =>
+      job.closingDate && new Date(job.closingDate).getTime() <= Date.now()))) {
       sendSuccess(res, cachedData);
       return;
     }
@@ -316,6 +317,8 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
       }
     } else {
       where.status = 'PUBLISHED';
+      // Keep the expiry constraint independent of the search OR below.
+      where.AND = [{ OR: [{ closingDate: null }, { closingDate: { gt: new Date() } }] }];
     }
 
     if (req.query.assignedOnly === 'true' && isRecruiter && currentUserId) {
@@ -548,6 +551,15 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
 
     const userId = req.user!.userId;
 
+    if (data.status === 'PUBLISHED' && data.closingDate && data.closingDate.getTime() <= Date.now()) {
+      sendError(res, 'Choose a future closing date before publishing.', 400);
+      return;
+    }
+    if (data.salaryMin && data.salaryMax && data.salaryMin > data.salaryMax) {
+      sendError(res, 'Minimum salary cannot exceed maximum salary.', 400);
+      return;
+    }
+    data.skills = [...new Set(data.skills.map(skill => skill.trim()).filter(Boolean))];
     const baseSlug = slugify(data.title);
 
     // jobCode is UNIQUE in Prisma / Firestore. Retry only on a jobCode race.
@@ -808,6 +820,27 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       updateData.publishedAt = new Date();
     }
 
+    if (Array.isArray(updateData.skills)) {
+      updateData.skills = [...new Set(updateData.skills.map((skill: string) => String(skill).trim()).filter(Boolean))];
+    }
+    if (updateData.salaryMin !== undefined || updateData.salaryMax !== undefined) {
+      const min = Number(updateData.salaryMin ?? existing.salaryMin);
+      const max = Number(updateData.salaryMax ?? existing.salaryMax);
+      if (min && max && min > max) {
+        sendError(res, 'Minimum salary cannot exceed maximum salary.', 400);
+        return;
+      }
+    }
+    const publishing = body.status === 'PUBLISHED' && existing.status !== 'PUBLISHED';
+    if (publishing || ((body.status ?? existing.status) === 'PUBLISHED' && body.closingDate !== undefined)) {
+      const closing = body.closingDate === undefined ? existing.closingDate : updateData.closingDate;
+      if (!closing && publishing) {
+        updateData.closingDate = new Date(Date.now() + 30 * 86400_000);
+      } else if (!closing || !(new Date(closing).getTime() > Date.now())) {
+        sendError(res, 'Choose a future closing date before publishing.', 400);
+        return;
+      }
+    }
     let updatedJob: any;
     if (shouldReadFromFirestore('jobs')) {
       const savedJob = await updateFirestoreModelDoc<Record<string, any>>('job', String(existing.id), updateData);
