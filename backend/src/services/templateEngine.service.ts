@@ -1,7 +1,7 @@
 import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { config } from '../config';
-import { wrapWithSkyBlueLayout } from './emailLayout.service';
+import { escapeEmailText, wrapWithSkyBlueLayout } from './emailLayout.service';
 import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
 import { findByUniqueField, updateFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
 
@@ -20,31 +20,24 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
     templateKey: 'WALK_IN_INVITATION',
     name: 'Walk-in Interview Invitation',
     category: 'Candidate',
-    subject: 'Walk-in Interview Invitation – {{job_title}}{{#if company_name}} at {{company_name}}{{/if}}',
-    htmlBody:
-      '<h2 style="font-size:18px;margin:0 0 16px;color:#0C4A6E;font-weight:700;">Walk-in Interview Invitation</h2>' +
-      '<p style="font-size:14px;line-height:1.6;margin:0 0 12px;color:#1E293B;">Dear <strong>{{candidate_name}}</strong>,</p>' +
-      '<p style="font-size:14px;line-height:1.6;margin:0 0 16px;color:#1E293B;">You have been invited to attend a walk-in interview session for the position of <strong>{{job_title}}</strong>{{#if company_name}} at <strong>{{company_name}}</strong>{{/if}}.</p>' +
-      '<div style="background-color:#F8FAFC;border:1px solid #E0F2FE;padding:18px;border-radius:10px;margin:20px 0;font-size:13.5px;line-height:1.6;color:#1E293B;">' +
-      '{{#if company_name}}<p style="margin:4px 0;font-size:13.5px;color:#1E293B;"><strong>Company:</strong> {{company_name}}</p>{{/if}}' +
-      '<p style="margin:4px 0;font-size:13.5px;color:#1E293B;"><strong>Date:</strong> {{walk_in_date}}</p>' +
-      '<p style="margin:4px 0;font-size:13.5px;color:#1E293B;"><strong>Reporting Time:</strong> {{reporting_time}}</p>' +
-      '<p style="margin:4px 0;font-size:13.5px;color:#1E293B;"><strong>Venue:</strong> {{venue_name}}</p>' +
-      '<p style="margin:4px 0;font-size:13.5px;color:#1E293B;"><strong>Address:</strong> {{venue_address}}</p>' +
-      '<p style="margin:4px 0;font-size:13.5px;"><strong style="color:#1E293B;">Google Maps:</strong> <a href="{{google_maps_link}}" target="_blank" style="color:#0284C7;font-size:13.5px;text-decoration:none;font-weight:600;">View Location on Maps</a></p>' +
-      '</div>' +
-      '<div style="background-color:#F0F9FF;border:1px solid #BAE6FD;border-left:4px solid #0EA5E9;padding:14px 16px;margin:18px 0;border-radius:6px;">' +
-      '<p style="margin:0;font-weight:700;color:#0C4A6E;font-size:13px;">Instructions:</p>' +
-      '<p style="margin:4px 0 0;font-size:13px;line-height:1.5;color:#0C4A6E;">{{instructions}}</p>' +
-      '</div>' +
-      '<p style="font-size:14px;margin:18px 0 12px;color:#1E293B;font-weight:500;">Please indicate your availability using the options below:</p>' +
-      '<div style="margin:22px 0;">' +
-      '<a href="{{confirm_url}}" style="background-color:#0284C7;color:#FFFFFF;padding:12px 22px;text-decoration:none;border-radius:8px;font-weight:700;display:inline-block;margin-right:10px;font-size:13px;line-height:1.2;box-shadow:0 2px 4px rgba(2,132,199,0.25);">Confirm Attendance</a>' +
-      '<a href="{{reschedule_url}}" style="background-color:#F0F9FF;color:#0284C7;border:1px solid #BAE6FD;padding:11px 20px;text-decoration:none;border-radius:8px;font-weight:700;display:inline-block;margin-right:10px;font-size:13px;line-height:1.2;">Request Another Date</a>' +
-      '<a href="{{not_interested_url}}" style="background-color:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;padding:11px 20px;text-decoration:none;border-radius:8px;font-weight:700;display:inline-block;font-size:13px;line-height:1.2;">Not Interested</a>' +
-      '</div>' +
-      '<p style="font-size:11.5px;color:#64748B;margin-top:18px;">If the buttons above do not open, please copy and paste this link: <a href="{{confirmation_url}}" style="color:#0284C7;word-break:break-all;font-size:11.5px;">{{confirmation_url}}</a></p>',
-    plainText: 'Dear {{candidate_name}}, You have been invited to attend a walk-in interview session for {{job_title}}{{#if company_name}} at {{company_name}}{{/if}} on {{walk_in_date}} at {{reporting_time}}. Venue: {{venue_name}}, {{venue_address}}. Please indicate your availability: {{confirmation_url}}',
+    subject: 'Walk-in interview{{#if job_title}} for {{job_title}}{{/if}}{{#if company_name}} at {{company_name}}{{/if}} | Orrica Edge',
+    htmlBody: `
+      <p style="font-size:21px;font-weight:bold;margin:0 0 14px">Hi {{candidate_name}},</p>
+      <p>You’re invited to a walk-in interview{{#if job_title}} for <strong>{{job_title}}</strong>{{/if}}{{#if company_name}} at <strong>{{company_name}}</strong>{{/if}}.</p>
+      <p style="margin:20px 0 6px"><strong>Interview details</strong></p>
+      {{#if walk_in_date}}<div>Date &nbsp; <strong>{{walk_in_date}}</strong></div>{{/if}}
+      {{#if reporting_time}}<div>Reporting time &nbsp; <strong>{{reporting_time}}</strong></div>{{/if}}
+      {{#if venue_name}}<div style="margin-top:10px"><strong>{{venue_name}}</strong></div>{{/if}}
+      {{#if venue_address}}<div>{{venue_address}}</div>{{/if}}
+      {{#if google_maps_link}}<a href="{{google_maps_link}}" style="display:inline-block;padding:8px 0">Get directions</a>{{/if}}
+      {{#if instructions}}<p style="white-space:pre-line"><strong>Before you arrive</strong><br>{{instructions}}</p>{{/if}}
+      <p>Please let us know whether you can attend.</p>
+      {{#if confirm_url}}<div><a href="{{confirm_url}}" style="display:inline-block;padding:12px 20px;background:#164eb1;border-radius:8px;color:white;text-decoration:none;font-weight:bold">Confirm attendance</a></div>{{/if}}
+      {{#if reschedule_url}}<div style="padding-top:12px"><a style="display:inline-block;padding:8px 0" href="{{reschedule_url}}">Request another date</a></div>{{/if}}
+      {{#if not_interested_url}}<div><a style="display:inline-block;padding:8px 0" href="{{not_interested_url}}">Not interested</a></div>{{/if}}
+      {{#if confirmation_url}}<p style="font-size:14px">Having trouble? <a href="{{confirmation_url}}">Open your invitation</a></p>{{/if}}
+      <p style="font-size:14px">Orrica Edge never charges candidates for interviews or placement.</p>`,
+    plainText: 'Hi {{candidate_name}}, you’re invited to a walk-in interview{{#if job_title}} for {{job_title}}{{/if}}{{#if company_name}} at {{company_name}}{{/if}}. {{walk_in_date}} {{reporting_time}}. {{venue_name}} {{venue_address}} {{google_maps_link}} {{instructions}} Respond here: {{confirmation_url}} — Orrica Edge LLP',
     variables: ['candidate_name', 'candidate_email', 'job_title', 'job_id', 'walk_in_date', 'walkin_date', 'reporting_time', 'walk_in_time', 'venue_name', 'venue_address', 'google_maps_link', 'instructions', 'candidate_instructions', 'confirmation_url', 'confirmation_link', 'confirm_url', 'reschedule_url', 'not_interested_url'],
   },
   WALK_IN_CONFIRMED_ACK: {
@@ -528,11 +521,20 @@ export const compileEmailTemplate = async (
     }
   }
 
+  if (templateKey === 'WALK_IN_INVITATION') {
+    if (/^walk-in interview candidate$/i.test((enrichedVars.job_title || '').trim())) enrichedVars.job_title = '';
+    for (const field of ['google_maps_link','confirm_url','reschedule_url','not_interested_url','confirmation_url']) {
+      if (!/^https?:\/\//i.test(enrichedVars[field] || '')) enrichedVars[field] = '';
+    }
+  }
   const interpolatedSubject = interpolateVariables(template.subject, enrichedVars);
-  const interpolatedHtmlContent = interpolateVariables(template.htmlBody, enrichedVars);
+  const interpolatedHtmlContent = interpolateVariables(template.htmlBody,
+    templateKey === 'WALK_IN_INVITATION'
+      ? Object.fromEntries(Object.entries(enrichedVars).map(([key, val]) => [key, escapeEmailText(String(val ?? ''))]))
+      : enrichedVars);
   const interpolatedPlainText = interpolateVariables(template.plainText || '', enrichedVars);
 
-  // Apply consistent SKY BLUE email layout wrapper
+
   const fullHtml = interpolatedHtmlContent.includes('<!DOCTYPE') || interpolatedHtmlContent.includes('<html')
     ? interpolatedHtmlContent
     : wrapWithSkyBlueLayout({
