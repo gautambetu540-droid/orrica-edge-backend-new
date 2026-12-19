@@ -248,6 +248,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
           jobCode: true,
           title: true,
           slug: true,
+          location: true,
           status: true,
           publishedAt: true,
           closingDate: true,
@@ -441,7 +442,8 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
       if (shouldReadFromFirestore('jobs')) {
         void incrementFirestoreJobView(cachedJob.id);
       } else {
-        prisma.job.update({ where: { id: cachedJob.id }, data: { views: { increment: 1 } } }).catch(() => {});
+        // View counts must not change the content modification date used by the sitemap.
+        prisma.$executeRaw`UPDATE "jobs" SET "views" = "views" + 1 WHERE "id" = ${cachedJob.id}`.catch(() => {});
       }
       sendSuccess(res, { job: cachedJob });
       return;
@@ -499,7 +501,8 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
 
     // Asynchronous view increment (Fire and forget)
     if (getProductionWritePauseState() === 'open') {
-      prisma.job.update({ where: { id: job.id }, data: { views: { increment: 1 } } }).catch(() => {});
+      // View counts must not change the content modification date used by the sitemap.
+      prisma.$executeRaw`UPDATE "jobs" SET "views" = "views" + 1 WHERE "id" = ${job.id}`.catch(() => {});
     }
 
     sendSuccess(res, { job: formattedJob });

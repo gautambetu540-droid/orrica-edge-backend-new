@@ -270,10 +270,8 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
 
     if (cached) {
       if (cached.post?.id) {
-        prisma.blogPost.update({
-          where: { id: cached.post.id },
-          data: { views: { increment: 1 } },
-        }).catch(() => {});
+        // View counts must not change the content modification date used by the sitemap.
+        prisma.$executeRaw`UPDATE "blog_posts" SET "views" = "views" + 1 WHERE "id" = ${cached.post.id}`.catch(() => {});
       }
       sendSuccess(res, cached);
       return;
@@ -311,10 +309,8 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
     const result = { post, relatedPosts };
     cache.set(cacheKey, result, 180);
 
-    prisma.blogPost.update({
-      where: { id: post.id },
-      data: { views: { increment: 1 } },
-    }).catch(() => {});
+    // View counts must not change the content modification date used by the sitemap.
+    prisma.$executeRaw`UPDATE "blog_posts" SET "views" = "views" + 1 WHERE "id" = ${post.id}`.catch(() => {});
 
     sendSuccess(res, result);
   } catch (err) {
