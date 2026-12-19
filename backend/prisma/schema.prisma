@@ -952,3 +952,10 @@ model EmployerRequirement {
   @@map("employer_requirements")
 }
 
+
+model NewsletterSubscriber {
+  email String @id
+  subscribedAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@map("newsletter_subscribers")
+}
