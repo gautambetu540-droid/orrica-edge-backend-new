@@ -1,3 +1,4 @@
+import { invalidate } from './live';
 // Lightweight In-Memory TTL Cache for High-Traffic Read Endpoints
 // Eliminates repetitive database hits for public jobs, blog listings, categories & dashboard metrics.
 
@@ -36,6 +37,8 @@ class MemoryCache {
   }
 
   public del(keyPrefix: string): void {
+    if (keyPrefix === 'jobs:') void invalidate('jobs');
+    if (keyPrefix === 'blogs:') void invalidate('blogs');
     for (const key of this.cache.keys()) {
       if (key.startsWith(keyPrefix)) {
         this.cache.delete(key);

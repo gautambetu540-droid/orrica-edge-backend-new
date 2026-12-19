@@ -1,3 +1,4 @@
+import { startLive, signalWrites, liveStatus } from './utils/live';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -142,6 +143,7 @@ app.get(['/health/live', '/api/health/live'], (_req, res) => {
     service: 'Orrica Edge ATS API Server',
     environment: config.nodeEnv,
     uptime: process.uptime(),
+    realtime: liveStatus(),
   });
 });
 
@@ -226,6 +228,7 @@ app.get(['/health/firebase', '/api/health/firebase'], async (_req, res) => {
 app.use('/api/docs', swaggerRouter);
 
 // Register API Routes for both /api/v1 and /api (Recruitment OS architecture)
+app.use(signalWrites);
 const registerApiRoutes = (prefix: string) => {
   app.use(`${prefix}/auth`, authRoutes);
   app.use(`${prefix}/user`, userRoutes);
@@ -386,8 +389,10 @@ const startServer = async () => {
       console.log(`=======================================================`);
     });
 
+    const stopLive = startLive(server, config.corsOrigin, config.jwt.accessSecret);
     const handleShutdown = (signal: string) => {
       console.log(`\n[SHUTDOWN] Received ${signal}. Closing HTTP server gracefully...`);
+      stopLive();
       server.close(() => {
         console.log('[SHUTDOWN] HTTP server closed cleanly. Exiting process.');
         process.exit(0);

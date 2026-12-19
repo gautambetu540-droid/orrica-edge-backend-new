@@ -1,3 +1,4 @@
+import { publicEntry } from '../utils/live';
 import { getProductionWritePauseState } from '../middlewares/production-write-pause.middleware';
 import { findFirestorePublicJob } from '../repositories/firestorePublicJobDetailRepository';
 import { listFirestorePublicJobs } from '../repositories/firestorePublicJobRepository';
@@ -285,7 +286,8 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
 
     const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
     const cacheKey = `jobs:${scope}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
-    const cachedData = cache.get(cacheKey);
+    const shared = scope === 'public' ? await publicEntry('jobs', cacheKey) : null;
+    const cachedData = (shared ? shared.value : cache.get(cacheKey));
     if (cachedData && (isStaff || !(cachedData as any).jobs?.some((job: any) =>
       job.closingDate && new Date(job.closingDate).getTime() <= Date.now()))) {
       sendSuccess(res, cachedData);
@@ -307,7 +309,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
         userRole,
         currentUserId,
       });
-      cache.set(cacheKey, result, 60);
+      if (shared) shared.save(result, 60); else cache.set(cacheKey, result, 60);
       sendSuccess(res, result);
       return;
     }
@@ -410,7 +412,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     };
 
     // Cache result for 60 seconds
-    cache.set(cacheKey, result, 60);
+    if (shared) shared.save(result, 60); else cache.set(cacheKey, result, 60);
 
     sendSuccess(res, result);
   } catch (err) {
@@ -435,7 +437,8 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     }
     const scope = isAdmin ? req.user!.role : isStaff ? `staff:${req.user!.userId}` : 'public';
     const cacheKey = `job:slug:${slug}:${scope}`;
-    const cachedJob = cache.get(cacheKey) as unknown as ({ id: string } & Record<string, unknown>) | null;
+    const shared = scope === 'public' ? await publicEntry('jobs', cacheKey) : null;
+    const cachedJob = (shared ? shared.value : cache.get(cacheKey)) as unknown as ({ id: string } & Record<string, unknown>) | null;
     if (cachedJob) {
       if (getProductionWritePauseState() !== 'open') {
         sendSuccess(res, { job: cachedJob });
@@ -457,7 +460,7 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
         sendError(res, 'Job not found', 404);
         return;
       }
-      cache.set(cacheKey, formattedJob, 120);
+      if (shared) shared.save(formattedJob, 120); else cache.set(cacheKey, formattedJob, 120);
       if (getProductionWritePauseState() === 'open') {
         void incrementFirestoreJobView(String(formattedJob.id));
       }
@@ -499,7 +502,7 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
     };
 
     // Cache single job for 120 seconds
-    cache.set(cacheKey, formattedJob, 120);
+    if (shared) shared.save(formattedJob, 120); else cache.set(cacheKey, formattedJob, 120);
 
     // Asynchronous view increment (Fire and forget)
     if (getProductionWritePauseState() === 'open') {

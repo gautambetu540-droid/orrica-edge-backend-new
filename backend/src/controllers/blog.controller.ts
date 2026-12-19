@@ -1,3 +1,4 @@
+import { publicEntry } from '../utils/live';
 import { randomUUID } from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { createFirestoreRecord } from '../repositories/firestoreCreateRepository';
@@ -109,19 +110,21 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
       (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_LIST_ENABLED === 'true')
     ) {
       const cacheKey = `blogs:${categoryValue || 'all'}:${searchValue}:${pageNum}:${limitNum}`;
-      const cached = cache.get(cacheKey);
+      const shared = await publicEntry('blogs', cacheKey);
+      const cached = (shared ? shared.value : cache.get(cacheKey));
       if (cached) {
         sendSuccess(res, cached);
         return;
       }
       const result = await listPublishedFirestoreBlogs(categoryValue, searchValue, pageNum, limitNum);
-      cache.set(cacheKey, result, 120);
+      if (shared) shared.save(result, 120); else cache.set(cacheKey, result, 120);
       sendSuccess(res, result);
       return;
     }
     const cacheKey = `blogs:${categoryValue || 'all'}:${searchValue}:${pageNum}:${limitNum}`;
 
-    const cached = cache.get(cacheKey);
+    const shared = await publicEntry('blogs', cacheKey);
+    const cached = (shared ? shared.value : cache.get(cacheKey));
     if (cached) {
       sendSuccess(res, cached);
       return;
@@ -176,7 +179,7 @@ export const getBlogPosts = async (req: Request, res: Response, next: NextFuncti
       },
     };
 
-    cache.set(cacheKey, result, 120);
+    if (shared) shared.save(result, 120); else cache.set(cacheKey, result, 120);
     sendSuccess(res, result);
   } catch (err) {
     next(err);
@@ -240,7 +243,8 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
       (process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_BLOG_DETAIL_ENABLED === 'true')
     ) {
       const cacheKey = `blog:slug:${slug}`;
-      const cached = cache.get(cacheKey) as CachedBlogResult | undefined;
+      const shared = await publicEntry('blogs', cacheKey);
+      const cached = (shared ? shared.value : cache.get(cacheKey)) as CachedBlogResult | undefined;
       if (cached) {
         if (cached.post?.id) {
           void requireFirestoreDb()
@@ -254,7 +258,7 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
       }
       const result = await findPublishedFirestoreBlog(slug);
       if (!result) { sendError(res, 'Article not found', 404); return; }
-      cache.set(cacheKey, result, 180);
+      if (shared) shared.save(result, 180); else cache.set(cacheKey, result, 180);
       if (result.post?.id) {
         void requireFirestoreDb()
           .collection(FIRESTORE_COLLECTIONS.blogPosts)
@@ -266,7 +270,8 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
       return;
     }
     const cacheKey = `blog:slug:${slug}`;
-    const cached = cache.get(cacheKey) as CachedBlogResult | undefined;
+    const shared = await publicEntry('blogs', cacheKey);
+    const cached = (shared ? shared.value : cache.get(cacheKey)) as CachedBlogResult | undefined;
 
     if (cached) {
       if (cached.post?.id) {
@@ -307,7 +312,7 @@ export const getBlogPostBySlug = async (req: Request, res: Response, next: NextF
     });
 
     const result = { post, relatedPosts };
-    cache.set(cacheKey, result, 180);
+    if (shared) shared.save(result, 180); else cache.set(cacheKey, result, 180);
 
     // View counts must not change the content modification date used by the sitemap.
     prisma.$executeRaw`UPDATE "blog_posts" SET "views" = "views" + 1 WHERE "id" = ${post.id}`.catch(() => {});
