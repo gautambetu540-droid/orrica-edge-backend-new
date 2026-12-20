@@ -31,6 +31,9 @@ const parseExperienceRange = (value: unknown): { min: number; max: number } | nu
 
   const text = value.trim();
 
+  if (/^0\s*[-–]\s*6 months?$/i.test(text)) return { min: 0, max: 0.5 };
+  if (/^6 months?\s*[-–]\s*1 year$/i.test(text)) return { min: 0.5, max: 1 };
+  if (/^10\+ years?$/i.test(text)) return { min: 10, max: 60 };
   const range = text.match(
     /(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)/i,
   );
@@ -148,8 +151,8 @@ const createJobSchema = z.object({
   location: z.string().trim().min(2),
   workMode: z.enum(['WORK_FROM_OFFICE', 'HYBRID', 'REMOTE']).default('WORK_FROM_OFFICE'),
   employmentType: z.enum(['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERNSHIP']).default('FULL_TIME'),
-  experienceMin: z.coerce.number().int().min(0).default(0),
-  experienceMax: z.coerce.number().int().min(0).default(3),
+  experienceMin: z.coerce.number().min(0).default(0),
+  experienceMax: z.coerce.number().min(0).default(3),
   salaryMin: z.coerce.number().optional(),
   salaryMax: z.coerce.number().optional(),
   salaryText: z.string().optional(),
@@ -721,15 +724,15 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
     const normalized = normalizeJobNumericFields(body);
 
     if (normalized.experienceMin !== undefined && Number.isFinite(normalized.experienceMin)) {
-      updateData.experienceMin = Math.max(0, Math.round(normalized.experienceMin));
+      updateData.experienceMin = Math.max(0, normalized.experienceMin);
     } else if (updateData.experienceMin !== undefined) {
-      updateData.experienceMin = Math.max(0, Math.round(Number(updateData.experienceMin) || 0));
+      updateData.experienceMin = Math.max(0, Number(updateData.experienceMin) || 0);
     }
 
     if (normalized.experienceMax !== undefined && Number.isFinite(normalized.experienceMax)) {
-      updateData.experienceMax = Math.max(0, Math.round(normalized.experienceMax));
+      updateData.experienceMax = Math.max(0, normalized.experienceMax);
     } else if (updateData.experienceMax !== undefined) {
-      updateData.experienceMax = Math.max(0, Math.round(Number(updateData.experienceMax) || 0));
+      updateData.experienceMax = Math.max(0, Number(updateData.experienceMax) || 0);
     }
 
     if (normalized.salaryMin !== undefined && Number.isFinite(normalized.salaryMin)) {

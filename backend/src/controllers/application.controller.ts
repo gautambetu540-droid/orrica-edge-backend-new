@@ -29,6 +29,7 @@ const applySchema = z.object({
   currentLocation: z.string().optional(),
   experienceYears: z.coerce.number().min(0).default(0),
   totalExperience: z.coerce.number().optional(),
+  relevantExperience: z.coerce.number().min(0).max(60).optional(),
   skills: z.preprocess((val) => {
     if (typeof val === 'string') {
       return val.split(',').map((s) => s.trim()).filter(Boolean);
@@ -161,6 +162,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
               languages: data.languages,
               ...(uploadResult ? { resumeUrl: uploadResult.fileUrl } : {}),
               totalExperience: experience,
+              relevantExperience: data.relevantExperience,
               experienceYears: experience,
               currentCompany: data.currentCompany,
               currentDesignation: data.currentDesignation,
@@ -187,6 +189,7 @@ export const applyForJob = async (req: Request, res: Response, next: NextFunctio
               languages: data.languages,
               resumeUrl: uploadResult?.fileUrl || '',
               totalExperience: experience,
+              relevantExperience: data.relevantExperience,
               experienceYears: experience,
               currentCompany: data.currentCompany,
               currentDesignation: data.currentDesignation,
