@@ -262,8 +262,8 @@ model Job {
   location             String
   workMode             WorkMode       @default(WORK_FROM_OFFICE)
   employmentType       EmploymentType @default(FULL_TIME)
-  experienceMin        Int            @default(0)
-  experienceMax        Int            @default(3)
+  experienceMin        Float          @default(0)
+  experienceMax        Float          @default(3)
   salaryMin            Decimal?       @db.Decimal(10, 2)
   salaryMax            Decimal?       @db.Decimal(10, 2)
   salaryText           String?
