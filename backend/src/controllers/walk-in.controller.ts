@@ -243,7 +243,26 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
 
     const venueConfigured = Boolean(venueNameStr && venueAddressStr);
 
+    // Only expose the requested date for this invitation. Notes stay private.
+    let reschedulePreferredDateTime: string | undefined;
+    if (candidate.walkInStatus === 'RESCHEDULE_REQUESTED' && targetSessionId) {
+      const response = useFirestore
+        ? await findRecentFirestoreWalkInActivity(candidate.id, ['WALK_IN_RESCHEDULE'])
+        : await prisma.candidateActivity.findFirst({
+            where: { candidateId: candidate.id, action: 'WALK_IN_RESCHEDULE' },
+            orderBy: { createdAt: 'desc' },
+            select: { metadata: true },
+          });
+      const meta = response?.metadata as Record<string, unknown> | undefined;
+      if (meta?.sessionId === targetSessionId && meta?.jobId === (tokenJobId || job?.id)
+          && typeof meta?.preferredDate === 'string'
+          && /^\d{4}-\d{2}-\d{2}$/.test(meta.preferredDate)) {
+        reschedulePreferredDateTime = meta.preferredDate;
+      }
+    }
+
     const sanitizedCandidate = {
+      reschedulePreferredDateTime,
       id: candidate.id,
       candidateCode: candidate.candidateCode,
       name: candidate.fullName || candidate.name,
@@ -554,7 +573,7 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
           comment,
           jobId: job?.id,
           applicationId: application?.id,
-          sessionId: savedSession?.id || tokenSessionId,
+          sessionId: tokenSessionId || savedSession?.id,
           submittedAt: new Date().toISOString(),
         },
       });
@@ -571,7 +590,7 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
             comment,
             jobId: job?.id,
             applicationId: application?.id,
-            sessionId: savedSession?.id || tokenSessionId,
+            sessionId: tokenSessionId || savedSession?.id,
             submittedAt: new Date().toISOString(),
           },
         },
