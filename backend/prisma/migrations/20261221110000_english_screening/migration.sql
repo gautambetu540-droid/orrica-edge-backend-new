@@ -1,0 +1,4 @@
+ALTER TABLE "candidates" ADD COLUMN IF NOT EXISTS "englishLevel" TEXT,
+  ADD COLUMN IF NOT EXISTS "verifiedEnglish" TEXT,
+  ADD COLUMN IF NOT EXISTS "versantLevel" TEXT;
+ALTER TABLE "jobs" ADD COLUMN IF NOT EXISTS "minimumEnglish" TEXT;

@@ -268,6 +268,8 @@ const createCandidateSchema = z.object({
 });
 
 const updateCandidateSchema = createCandidateSchema.partial().extend({
+  verifiedEnglish: z.enum(['Basic','Elementary','Intermediate','Upper Intermediate','Advanced','Proficient']).nullable().optional(),
+  versantLevel: z.enum(['V1','V2','V3','V4','V5','V6']).nullable().optional(),
   candidateCode: z.string().optional(),
   operationalStatus: z.string().trim().max(64).nullable().optional(),
   sourceActivity: z.string().optional(),
@@ -1061,6 +1063,11 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
         take: limitNum,
         orderBy,
         include: {
+          voiceScreenings: {
+            where: { status: { notIn: ['DELETED','REVOKED','DELETION_PENDING'] } },
+            orderBy: { createdAt: 'desc' }, take: 1,
+            select: { manualScore: true, assessment: true, status: true },
+          },
           sourcingRecruiter: {
             select: {
               id: true,
@@ -1110,6 +1117,7 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
                   id: true,
                   title: true,
                   jobCode: true,
+                  minimumEnglish: true,
                   department: true,
                   location: true,
                   workMode: true,
@@ -1193,7 +1201,12 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
       console.warn('[getCandidates] status summary groupBy non-blocking notice:', groupErr);
     }
 
-    const enrichedCandidates = await enrichCandidatesWithRecruiters(candidates);
+    const directoryRows = candidates.map(({voiceScreenings, ...candidate}) => {
+      const latest = voiceScreenings[0];
+      const score = latest?.manualScore ?? (latest?.assessment as {overallScore?: number} | null)?.overallScore;
+      return { ...candidate, voiceScore: typeof score === 'number' ? score : null, voiceState: latest?.status };
+    });
+    const enrichedCandidates = await enrichCandidatesWithRecruiters(directoryRows);
     const maskedCandidates = maskCandidatesListForRole(enrichedCandidates, userRole);
 
     sendSuccess(res, {
@@ -2033,6 +2046,8 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
       'preferredLocation',
       'totalExperience',
       'relevantExperience',
+      'verifiedEnglish',
+      'versantLevel',
       'experienceYears',
       'highestQualification',
       'education',

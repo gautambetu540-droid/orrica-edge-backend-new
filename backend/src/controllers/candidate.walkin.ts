@@ -141,7 +141,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
     const snapshot = selectedSessionId && previous.sessionId === selectedSessionId ? previous : {};
     const clientName = walkInCompany(location, selectedSessionId, snapshot, job?.client?.companyName);
     if (!clientName) {
-      sendError(res, 'Select a location with a Location Identifier Name before resending.', 400);
+      sendError(res, 'Enter the company name in Locations Master before resending.', 400);
       return;
     }
 
@@ -273,7 +273,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
           jobId: job?.id,
           applicationId: application?.id,
           sessionId: selectedSessionId || savedSession.id,
-          locationName: clientName,
+          companyName: clientName,
           walkInDate: walkInDateStr,
           reportingTime: reportingTimeStr,
           venueName: venueNameStr,
@@ -296,7 +296,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
             jobId: job?.id,
             applicationId: application?.id,
             sessionId: selectedSessionId || savedSession.id,
-            locationName: clientName,
+            companyName: clientName,
             walkInDate: walkInDateStr,
             reportingTime: reportingTimeStr,
             venueName: venueNameStr,
@@ -443,7 +443,7 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
     }
     const clientName = walkInCompany(locationVenue, targetSessionId, null, job?.client?.companyName);
     if (!clientName) {
-      sendError(res, 'Select a location with a Location Identifier Name before sending.', 400);
+      sendError(res, 'Enter the company name in Locations Master before sending.', 400);
       return;
     }
 
@@ -615,7 +615,7 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
           jobId: job?.id,
           applicationId: application?.id,
           sessionId: targetSessionId || savedSession.id,
-          locationName: clientName,
+          companyName: clientName,
           walkInDate: walkInDateStr,
           interviewDate: readableInterviewDate,
           reportingTime,
@@ -640,7 +640,7 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
             jobId: job?.id,
             applicationId: application?.id,
             sessionId: targetSessionId || savedSession.id,
-            locationName: clientName,
+            companyName: clientName,
             walkInDate: walkInDateStr,
             interviewDate: readableInterviewDate,
             reportingTime,

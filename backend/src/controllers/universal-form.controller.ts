@@ -601,6 +601,10 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
       }
     }
 
+    if (body.englishLevel && !['Basic','Elementary','Intermediate','Upper Intermediate','Advanced','Proficient'].includes(body.englishLevel)) {
+      sendError(res, 'Select a valid English level.', 400);
+      return;
+    }
     const uploadResult = req.file
       ? await uploadResumeFile(req.file, fullName)
       : null;
@@ -625,6 +629,7 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
       education: highestQual,
       totalExperience: totalExp,
       relevantExperience: relExp,
+      ...(body.englishLevel ? { englishLevel: body.englishLevel } : {}),
       experienceYears: totalExp,
       currentCompany: String(body.currentCompany || '').trim() || undefined,
       currentDesignation: String(body.currentDesignation || '').trim() || undefined,

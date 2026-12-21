@@ -23,7 +23,8 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
     subject: 'Walk-in interview{{#if job_title}} for {{job_title}}{{/if}}{{#if company_name}} at {{company_name}}{{/if}} | Orrica Edge',
     htmlBody: `
       <p style="font-size:21px;font-weight:bold;margin:0 0 14px">Hi {{candidate_name}},</p>
-      <p>You’re invited to a walk-in interview{{#if job_title}} for <strong>{{job_title}}</strong>{{/if}}{{#if company_name}} at <strong>{{company_name}}</strong>{{/if}}.</p>
+      <p>You’re invited to a walk-in interview{{#if job_title}} for <strong>{{job_title}}</strong>{{/if}}.</p>
+      <p><strong>Company:</strong> {{company_name}}</p>
       <p style="margin:20px 0 6px"><strong>Interview details</strong></p>
       {{#if walk_in_date}}<div>Date &nbsp; <strong>{{walk_in_date}}</strong></div>{{/if}}
       {{#if reporting_time}}<div>Reporting time &nbsp; <strong>{{reporting_time}}</strong></div>{{/if}}
@@ -37,7 +38,7 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
       {{#if not_interested_url}}<div><a style="display:inline-block;padding:8px 0" href="{{not_interested_url}}">Not interested</a></div>{{/if}}
       {{#if confirmation_url}}<p style="font-size:14px">Having trouble? <a href="{{confirmation_url}}">Open your invitation</a></p>{{/if}}
       <p style="font-size:14px">Orrica Edge never charges candidates for interviews or placement.</p>`,
-    plainText: 'Hi {{candidate_name}}, you’re invited to a walk-in interview{{#if job_title}} for {{job_title}}{{/if}}{{#if company_name}} at {{company_name}}{{/if}}. {{walk_in_date}} {{reporting_time}}. {{venue_name}} {{venue_address}} {{google_maps_link}} {{instructions}} Respond here: {{confirmation_url}} — Orrica Edge LLP',
+    plainText: 'Hi {{candidate_name}}, you’re invited to a walk-in interview{{#if job_title}} for {{job_title}}{{/if}}. Company: {{company_name}}. {{walk_in_date}} {{reporting_time}}. {{venue_name}} {{venue_address}} {{google_maps_link}} {{instructions}} Respond here: {{confirmation_url}} — Orrica Edge LLP',
     variables: ['candidate_name', 'candidate_email', 'job_title', 'job_id', 'walk_in_date', 'walkin_date', 'reporting_time', 'walk_in_time', 'venue_name', 'venue_address', 'google_maps_link', 'instructions', 'candidate_instructions', 'confirmation_url', 'confirmation_link', 'confirm_url', 'reschedule_url', 'not_interested_url'],
   },
   WALK_IN_CONFIRMED_ACK: {
@@ -528,7 +529,7 @@ export const compileEmailTemplate = async (
     }
   }
   if (templateKey.startsWith('WALK_IN_') && !companyName) {
-    throw new Error('Walk-in email requires a company name. Check the location identifier.');
+    throw new Error('Walk-in email requires a company name. Check Locations Master.');
   }
   const interpolatedSubject = interpolateVariables(template.subject, enrichedVars);
   const interpolatedHtmlContent = interpolateVariables(template.htmlBody,
