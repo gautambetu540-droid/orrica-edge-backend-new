@@ -957,16 +957,15 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
       andFilters.push({ applications: { some: applicationSome } });
     }
 
-    if (String(walkInOnly).toLowerCase() === 'true') {
+    const attendance = String(walkInOnly).toLowerCase() === 'true';
+    const invitationActions = ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'];
+    if (attendance) {
       andFilters.push({
         OR: [
           { walkInStatus: { not: null } },
           { walkInDate: { not: null } },
           { walkInTime: { not: null } },
-          { walkInConfirmationStatus: { not: null } },
-          { walkInSessionId: { not: null } },
-          { venueName: { not: null } },
-          { isWalkIn: true },
+          { activities: { some: { action: { in: invitationActions } } } },
         ],
       });
     }
@@ -1002,6 +1001,9 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
       const q = String(search).trim();
       const phoneDigits = q.replace(/\D/g, '');
       const searchConditions: any[] = [
+        ...(attendance && q.startsWith('wic_') ? [
+          { activities: { some: { action: { in: invitationActions }, metadata: { path: ['token'], equals: q } } } },
+        ] : []),
         { candidateCode: { contains: q, mode: 'insensitive' } },
         { name: { contains: q, mode: 'insensitive' } },
         { fullName: { contains: q, mode: 'insensitive' } },
@@ -1138,6 +1140,8 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
             take: 20,
           },
           activities: {
+            // Unrelated notes must not push the latest invite out of the activity window.
+            ...(attendance ? { where: { action: { in: invitationActions } } } : {}),
             orderBy: { createdAt: 'desc' },
             take: 25,
             select: {
