@@ -4,7 +4,7 @@ import { sendSuccess, sendError } from '../utils/response';
 import { sendDynamicEmail } from '../services/email.service';
 import { formatCandidateGreetingName, formatCandidateGreeting } from '../utils/nameFormatter';
 import { formatWalkInDate, formatReadableInterviewDate } from '../utils/dateFormatter';
-import { findWalkInLocationById } from './walk-in.controller';
+import { findWalkInLocationById, walkInCompany } from './walk-in.controller';
 import { logCandidateTimeline } from '../services/timeline.service';
 import { logAudit } from '../services/audit.service';
 import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
@@ -15,6 +15,18 @@ import {
   findRecentFirestoreWalkInActivity,
   hydrateFirestoreCandidate,
 } from '../repositories/firestoreCandidateRepository';
+
+async function lastInvitation(candidateId: string, jobId?: string) {
+  const actions = ['WALK_IN_INVITATION_SENT', 'WALK_IN_EMAIL_RESENT', 'WALK_IN_SCHEDULED'];
+  const row = shouldReadFromFirestore('candidates')
+    ? await findRecentFirestoreWalkInActivity(candidateId, actions)
+    : await prisma.candidateActivity.findFirst({
+        where: { candidateId, action: { in: actions } },
+        orderBy: { createdAt: 'desc' },
+      });
+  const meta = (row?.metadata || {}) as Record<string, string>;
+  return meta.jobId && meta.jobId !== jobId ? {} : meta;
+}
 
 export const resendWalkInEmail = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -123,6 +135,16 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
     const hiringProcess = (job?.hiringProcess as any) || {};
     const savedSession = hiringProcess.walkInSession || {};
 
+    const previous = await lastInvitation(candidate.id, job?.id);
+    const selectedSessionId = (req.body?.sessionId || req.body?.locationId || previous.sessionId || savedSession.locationId || savedSession.id || '').trim();
+    const location = selectedSessionId ? await findWalkInLocationById(selectedSessionId) : null;
+    const snapshot = selectedSessionId && previous.sessionId === selectedSessionId ? previous : {};
+    const clientName = walkInCompany(location, selectedSessionId, snapshot, job?.client?.companyName);
+    if (!clientName) {
+      sendError(res, 'Select a location with a Location Identifier Name before resending.', 400);
+      return;
+    }
+
     // Walk-in session validation
     const rawDate = req.body?.walkInDate || candidate.walkInDate || savedSession.date || savedSession.interviewDate;
     const dateInfo = formatWalkInDate(rawDate);
@@ -131,10 +153,10 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
       return;
     }
 
-    const reportingTimeStr = (req.body?.reportingTime || candidate.walkInTime || savedSession.reportingTime || '').trim();
-    const venueNameStr = (req.body?.venueName || savedSession.venueName || '').trim();
-    const venueAddressStr = (req.body?.venueAddress || savedSession.venueAddress || '').trim();
-    let googleMapsLinkStr = (req.body?.googleMapsLink || savedSession.googleMapsLink || '').trim();
+    const reportingTimeStr = (candidate.walkInTime || snapshot.reportingTime || req.body?.reportingTime || savedSession.reportingTime || '').trim();
+    const venueNameStr = (snapshot.venueName || req.body?.venueName || savedSession.venueName || '').trim();
+    const venueAddressStr = (snapshot.venueAddress || req.body?.venueAddress || savedSession.venueAddress || '').trim();
+    let googleMapsLinkStr = (snapshot.googleMapsLink || req.body?.googleMapsLink || savedSession.googleMapsLink || '').trim();
 
     if (!googleMapsLinkStr && venueAddressStr) {
       googleMapsLinkStr = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(venueAddressStr);
@@ -182,11 +204,8 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
     }
 
     const jobTitle = req.body?.jobTitle || job?.title || 'Walk-in Interview Candidate';
-    const rawClientName = (req.body?.clientName || req.body?.companyName || job?.client?.companyName || '').trim();
-    const clientName = (rawClientName && !['orrica edge', 'orrica edge partner', 'orrica edge llp', 'orrica'].includes(rawClientName.toLowerCase())) ? rawClientName : '';
     const walkInDateStr = dateInfo.dateStr;
     const greetingName = formatCandidateGreetingName(candidate);
-    const selectedSessionId = (req.body?.sessionId || req.body?.locationId || (candidate as any).walkInSessionId || savedSession.id || '').trim();
 
     // Encode structured token containing exact candidate, job, application, and session signature
     const tokenPayload = {
@@ -209,6 +228,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
       candidate_email: candidate.email,
       job_title: jobTitle,
       client_name: clientName,
+      company_name: clientName,
       walk_in_date: walkInDateStr,
       walkin_date: walkInDateStr,
       walk_in_date_formatted: dateInfo.displayDate,
@@ -253,6 +273,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
           jobId: job?.id,
           applicationId: application?.id,
           sessionId: selectedSessionId || savedSession.id,
+          locationName: clientName,
           walkInDate: walkInDateStr,
           reportingTime: reportingTimeStr,
           venueName: venueNameStr,
@@ -275,6 +296,7 @@ export const resendWalkInEmail = async (req: Request, res: Response, next: NextF
             jobId: job?.id,
             applicationId: application?.id,
             sessionId: selectedSessionId || savedSession.id,
+            locationName: clientName,
             walkInDate: walkInDateStr,
             reportingTime: reportingTimeStr,
             venueName: venueNameStr,
@@ -413,10 +435,16 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
     const readableInterviewDate = formatReadableInterviewDate(rawDate) || dateInfo.displayDate;
 
     const selectedSessionId = (req.body?.sessionId || req.body?.locationId || '').trim();
-    const targetSessionId = selectedSessionId || savedSession.id || '';
+    const targetSessionId = (selectedSessionId && selectedSessionId !== savedSession.id)
+      ? selectedSessionId : savedSession.locationId || selectedSessionId || savedSession.id || '';
     let locationVenue: any = null;
-    if (selectedSessionId) {
-      locationVenue = await findWalkInLocationById(selectedSessionId);
+    if (targetSessionId) {
+      locationVenue = await findWalkInLocationById(targetSessionId);
+    }
+    const clientName = walkInCompany(locationVenue, targetSessionId, null, job?.client?.companyName);
+    if (!clientName) {
+      sendError(res, 'Select a location with a Location Identifier Name before sending.', 400);
+      return;
     }
 
     const reportingTime = (
@@ -485,8 +513,6 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
       });
 
     const jobTitle = req.body?.jobTitle || job?.title || 'Walk-in Interview Candidate';
-    const rawClientName = (req.body?.clientName || req.body?.companyName || job?.client?.companyName || '').trim();
-    const clientName = (rawClientName && !['orrica edge', 'orrica edge partner', 'orrica edge llp', 'orrica'].includes(rawClientName.toLowerCase())) ? rawClientName : '';
     const walkInDateStr = dateInfo.dateStr;
     const greetingName = formatCandidateGreetingName(candidate);
 
@@ -589,6 +615,7 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
           jobId: job?.id,
           applicationId: application?.id,
           sessionId: targetSessionId || savedSession.id,
+          locationName: clientName,
           walkInDate: walkInDateStr,
           interviewDate: readableInterviewDate,
           reportingTime,
@@ -613,6 +640,7 @@ export const sendWalkInInvitation = async (req: Request, res: Response, next: Ne
             jobId: job?.id,
             applicationId: application?.id,
             sessionId: targetSessionId || savedSession.id,
+            locationName: clientName,
             walkInDate: walkInDateStr,
             interviewDate: readableInterviewDate,
             reportingTime,
@@ -763,8 +791,12 @@ export const approveWalkInReschedule = async (req: Request, res: Response, next:
 
     const hiringProcess = (job?.hiringProcess as any) || {};
     const savedSession = hiringProcess.walkInSession || {};
-    const venueNameStr = (savedSession.venueName || '').trim();
-    const venueAddressStr = (savedSession.venueAddress || '').trim();
+    const previous = await lastInvitation(candidate.id, job?.id);
+    const sessionId = previous.sessionId || savedSession.locationId || savedSession.id;
+    const location = sessionId ? await findWalkInLocationById(sessionId) : null;
+    const clientName = walkInCompany(location, sessionId, previous, job?.client?.companyName);
+    const venueNameStr = (previous.venueName || savedSession.venueName || '').trim();
+    const venueAddressStr = (previous.venueAddress || savedSession.venueAddress || '').trim();
 
     if (candidate.email && candidate.email.includes('@')) {
       try {
@@ -779,6 +811,7 @@ export const approveWalkInReschedule = async (req: Request, res: Response, next:
             walk_in_date: dateStr,
             walkin_date: dateStr,
             walk_in_date_formatted: dateInfo.displayDate,
+            company_name: clientName,
             reporting_time: newWalkInTime,
             venue_name: venueNameStr,
             venue_address: venueAddressStr,

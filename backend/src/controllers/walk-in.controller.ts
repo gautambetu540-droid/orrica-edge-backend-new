@@ -66,6 +66,14 @@ export function parseWalkInToken(rawToken: string): DecodedTokenPayload {
  * Public candidate details lookup by confirmation token
  * GET /api/v1/walk-in/confirm/:token
  */
+export function walkInCompany(location: WalkInLocation | null, sessionId: string, meta: any, fallback?: string) {
+  const identifier = (sessionId && meta?.sessionId === sessionId && meta.locationName?.trim())
+    || (location?.id === sessionId && location?.locationName?.trim());
+  if (identifier) return identifier;
+  const company = fallback?.trim() || '';
+  return /^orrica(?: edge(?: partner| llp)?)?$/i.test(company) ? '' : company;
+}
+
 export const getWalkInConfirmation = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const rawToken = req.params.token;
@@ -178,7 +186,10 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
     const activityMeta = (recentActivity?.metadata as any) || {};
 
     // 2. Resolve target session / location ID
-    const targetSessionId = tokenSessionId || activityMeta.sessionId || (candidate as any).walkInSessionId;
+    const sessionKey = tokenSessionId || activityMeta.sessionId || (candidate as any).walkInSessionId;
+    const linkedSession = (job?.hiringProcess as any)?.walkInSession;
+    const targetSessionId = sessionKey && sessionKey === linkedSession?.id
+      ? linkedSession.locationId || sessionKey : sessionKey;
     let locationVenue: WalkInLocation | null = null;
     if (targetSessionId) {
       locationVenue = await findWalkInLocationById(targetSessionId);
@@ -187,8 +198,9 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
     // 3. Match job hiring process session ONLY if it genuinely matches targetSessionId
     const hiringProcess = (job?.hiringProcess as any) || {};
     const savedSession = hiringProcess.walkInSession || {};
+    const clientName = walkInCompany(locationVenue, targetSessionId, activityMeta, job?.client?.companyName);
     const isSavedSessionMatch = Boolean(
-      (savedSession.id && (savedSession.id === targetSessionId || savedSession.id === tokenSessionId)) ||
+      (savedSession.id && (savedSession.id === targetSessionId || savedSession.id === sessionKey)) ||
       (!locationVenue && !activityMeta.venueName)
     );
 
@@ -308,13 +320,13 @@ export const getWalkInConfirmation = async (req: Request, res: Response, next: N
       instructions: instructionsStr,
       candidateInstructions: instructionsStr,
       venueConfigured,
-      clientName: job?.client?.companyName || 'Orrica Edge Partner',
+      clientName,
     };
 
     const payload = {
       candidate: sanitizedCandidate,
       jobTitle: job?.title || 'Walk-in Interview Candidate',
-      clientName: job?.client?.companyName || 'Orrica Edge Partner',
+      clientName,
       session: sessionDetails,
       venueConfigured,
     };
@@ -430,8 +442,6 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
 
     const job = application?.job;
     const jobTitle = job?.title || 'Walk-in Interview';
-    const rawClientName = (job?.client?.companyName || '').trim();
-    const clientName = (rawClientName && !['orrica edge', 'orrica edge partner', 'orrica edge llp', 'orrica'].includes(rawClientName.toLowerCase())) ? rawClientName : '';
     const greetingName = formatCandidateGreetingName(candidate);
 
     // Resolve the exact walk-in invitation venue from recent candidate activity or location
@@ -450,7 +460,10 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
         });
     const activityMeta = (recentActivity?.metadata as any) || {};
 
-    const targetSessionId = tokenSessionId || activityMeta.sessionId || (candidate as any).walkInSessionId;
+    const sessionKey = tokenSessionId || activityMeta.sessionId || (candidate as any).walkInSessionId;
+    const linkedSession = (job?.hiringProcess as any)?.walkInSession;
+    const targetSessionId = sessionKey && sessionKey === linkedSession?.id
+      ? linkedSession.locationId || sessionKey : sessionKey;
     let locationVenue: WalkInLocation | null = null;
     if (targetSessionId) {
       locationVenue = await findWalkInLocationById(targetSessionId);
@@ -458,8 +471,9 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
 
     const hiringProcess = (job?.hiringProcess as any) || {};
     const savedSession = hiringProcess.walkInSession || {};
+    const clientName = walkInCompany(locationVenue, targetSessionId, activityMeta, job?.client?.companyName);
     const isSavedSessionMatch = Boolean(
-      (savedSession.id && (savedSession.id === targetSessionId || savedSession.id === tokenSessionId)) ||
+      (savedSession.id && (savedSession.id === targetSessionId || savedSession.id === sessionKey)) ||
       (!locationVenue && !activityMeta.venueName)
     );
 
@@ -626,7 +640,7 @@ export const submitWalkInConfirmation = async (req: Request, res: Response, next
             company_name: clientName,
             walk_in_date: walkInDateStr,
             walkin_date: walkInDateStr,
-            reporting_time: candidate.walkInTime || savedSession.reportingTime || '09:30 AM',
+            reporting_time: candidate.walkInTime || activityMeta.reportingTime || savedSession.reportingTime || '',
             venue_name: venueNameStr,
             venue_address: venueAddressStr,
             google_maps_link: googleMapsLinkStr,
@@ -766,6 +780,7 @@ export const updateWalkInSession = async (req: Request, res: Response, next: Nex
 
     const updatedSession = {
       id: sessionData.id || sessionIdOrJobId,
+      locationId: sessionData.locationId || undefined,
       jobId: job.id,
       date: dateInfo.dateStr,
       interviewDate: dateInfo.dateStr,
