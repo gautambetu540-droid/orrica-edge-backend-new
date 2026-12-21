@@ -67,11 +67,18 @@ export function parseWalkInToken(rawToken: string): DecodedTokenPayload {
  * GET /api/v1/walk-in/confirm/:token
  */
 export function walkInCompany(location: WalkInLocation | null, sessionId: string, meta: any, fallback?: string) {
-  const identifier = (sessionId && meta?.sessionId === sessionId && meta.locationName?.trim())
-    || (location?.id === sessionId && location?.locationName?.trim());
-  if (identifier) return identifier;
-  const company = fallback?.trim() || '';
-  return /^orrica(?: edge(?: partner| llp)?)?$/i.test(company) ? '' : company;
+  // Legacy locationName snapshots can contain a building rather than the employer.
+  const names = [
+    sessionId && location?.id === sessionId ? location.companyName : undefined,
+    sessionId && meta?.sessionId === sessionId ? meta.companyName : undefined,
+    fallback,
+  ];
+  for (const name of names) {
+    if (typeof name !== 'string') continue;
+    const company = name.trim();
+    if (company && !/^(orrica( edge( partner| llp)?| partner center)?|hiring partner|confidential( employer)?|n\/a|[-—])$/i.test(company)) return company;
+  }
+  return '';
 }
 
 export const getWalkInConfirmation = async (req: Request, res: Response, next: NextFunction): Promise<void> => {

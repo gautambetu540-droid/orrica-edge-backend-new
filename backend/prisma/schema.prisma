@@ -251,6 +251,7 @@ model Client {
 }
 
 model Job {
+  minimumEnglish String?
   id                   String         @id @default(uuid())
   jobCode              String         @unique
   title                String
@@ -298,6 +299,9 @@ model Job {
 }
 
 model Candidate {
+  englishLevel String?
+  verifiedEnglish String?
+  versantLevel String?
   id                  String              @id @default(uuid())
   candidateCode       String              @unique
   userId              String?             @unique

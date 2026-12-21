@@ -151,6 +151,7 @@ const createJobSchema = z.object({
   location: z.string().trim().min(2),
   workMode: z.enum(['WORK_FROM_OFFICE', 'HYBRID', 'REMOTE']).default('WORK_FROM_OFFICE'),
   employmentType: z.enum(['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERNSHIP']).default('FULL_TIME'),
+  minimumEnglish: z.enum(['Basic','Elementary','Intermediate','Upper Intermediate','Advanced','Proficient']).nullable().optional(),
   experienceMin: z.coerce.number().min(0).default(0),
   experienceMax: z.coerce.number().min(0).default(3),
   salaryMin: z.coerce.number().optional(),
@@ -374,6 +375,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
           location: true,
           workMode: true,
           employmentType: true,
+          minimumEnglish: true,
           experienceMin: true,
           experienceMax: true,
           salaryText: true,
@@ -672,6 +674,10 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
     const body = req.body || {};
     const updateData: any = {};
 
+    if (body.minimumEnglish != null && !['Basic','Elementary','Intermediate','Upper Intermediate','Advanced','Proficient'].includes(body.minimumEnglish)) {
+      sendError(res, 'Invalid minimum English level.', 400);
+      return;
+    }
     const scalarFields = [
       'title',
       'slug',
@@ -680,6 +686,7 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       'location',
       'workMode',
       'employmentType',
+      'minimumEnglish',
       'experienceMin',
       'experienceMax',
       'salaryMin',
