@@ -426,6 +426,21 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
 };
 
 // 2. Get Single Job by Slug (Full Details)
+// Keep the live total separate from the cached job content. Applications are unique per job and candidate.
+export const getAppliedCount = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const job = await prisma.job.findFirst({
+      where: { id: req.params.id, status: { in: ['PUBLISHED', 'FILLED', 'CLOSED', 'ARCHIVED'] } },
+      select: { _count: { select: { applications: true } } },
+    });
+    res.set('Cache-Control', 'no-store');
+    if (!job) return void sendError(res, 'Job not found', 404);
+    sendSuccess(res, { appliedCount: job._count.applications });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export const getJobBySlug = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { slug } = req.params;
