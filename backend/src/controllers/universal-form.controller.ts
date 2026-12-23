@@ -534,6 +534,10 @@ export const submitPublicUniversalForm = async (req: Request, res: Response, nex
               select: { id: true, title: true, status: true, closingDate: true },
             });
 
+        if (targetJob?.status === 'CLOSED') {
+          sendError(res, 'Hiring closed. Please choose another job.', 409);
+          return;
+        }
         if (targetJob?.closingDate && new Date(targetJob.closingDate).getTime() <= Date.now()) {
           targetJob = null;
         }

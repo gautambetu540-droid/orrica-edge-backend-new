@@ -1294,7 +1294,7 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
       : (data.assignedRecruiterId || data.ownerRecruiterId || sourcingRecruiterId || null);
 
     const targetJobIdentifier = data.jobId || data.targetJobId;
-    let targetJob: { id: string; jobCode: string; title: string; department: string | null } | null = null;
+    let targetJob: { status?: string; id: string; jobCode: string; title: string; department: string | null } | null = null;
     if (targetJobIdentifier) {
       targetJob = useFirestore
         ? ((await findFirestoreJobByIdOrCode(targetJobIdentifier)) as any)
@@ -1305,10 +1305,14 @@ export const createCandidate = async (req: Request, res: Response, next: NextFun
                 { jobCode: targetJobIdentifier },
               ],
             },
-            select: { id: true, jobCode: true, title: true, department: true },
+            select: { id: true, status: true, jobCode: true, title: true, department: true },
           });
     }
 
+    if (targetJob?.status === 'CLOSED') {
+      sendError(res, 'Hiring closed. Please choose another job.', 409);
+      return;
+    }
     const candidateName = data.name || data.fullName || 'Candidate';
     const candidateLocation = data.currentLocation || data.location || '';
     const totalExp = data.totalExperience ?? data.experienceYears ?? 0;
@@ -3298,7 +3302,7 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
       ? await findFirestoreJobByIdOrCode(jobId)
       : await prisma.job.findUnique({
           where: { id: jobId },
-          select: { id: true, jobCode: true, title: true, department: true, location: true, client: { select: { companyName: true } } },
+          select: { id: true, status: true, jobCode: true, title: true, department: true, location: true, client: { select: { companyName: true } } },
         });
 
     if (!job) {
@@ -3350,6 +3354,10 @@ export const assignJobToCandidate = async (req: Request, res: Response, next: Ne
           },
         });
       } else {
+        if (job.status === 'CLOSED') {
+          sendError(res, 'Hiring closed. Please choose another job.', 409);
+          return;
+        }
         isNewApplication = true;
         const applicationCode = await generateApplicationCode(prisma);
         const recruiterId = candidate.ownerRecruiterId || (['RECRUITER', 'FREELANCE_RECRUITER'].includes(userRole) ? currentUserId : null);
@@ -3488,7 +3496,7 @@ export const bulkAssignJobToCandidates = async (req: Request, res: Response, nex
       ? await findFirestoreJobByIdOrCode(jobId)
       : await prisma.job.findUnique({
           where: { id: jobId },
-          select: { id: true, jobCode: true, title: true, department: true },
+          select: { id: true, status: true, jobCode: true, title: true, department: true },
         });
 
     if (!job) {
@@ -3499,6 +3507,11 @@ export const bulkAssignJobToCandidates = async (req: Request, res: Response, nex
     const currentUserId = req.user?.userId;
     const userRole = req.user?.role || 'ADMIN';
     const userEmail = req.user?.email || 'User';
+
+    if (job.status === 'CLOSED') {
+      sendError(res, 'Hiring closed. Please choose another job.', 409);
+      return;
+    }
 
     const candidates: any[] = useFirestore
       ? await findFirestoreCandidatesByIdentifiers(candidateIds.map(String))
