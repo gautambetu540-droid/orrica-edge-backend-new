@@ -289,7 +289,8 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     }
 
     const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
-    const cacheKey = `jobs:${scope}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
+    const includeClosed = req.query.includeClosed === 'true';
+    const cacheKey = `jobs:${scope}:${includeClosed ? 'directory' : 'active'}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
     const shared = scope === 'public' ? await publicEntry('jobs', cacheKey) : null;
     const cachedData = (shared ? shared.value : cache.get(cacheKey));
     if (cachedData && (isStaff || !(cachedData as any).jobs?.some((job: any) =>
@@ -321,12 +322,13 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const where: any = {};
     if (isStaff) {
       if (status && status !== 'ALL') {
-        where.status = status as any;
+        where.status = includeClosed && status === 'PUBLISHED' ? { in: ['PUBLISHED', 'CLOSED'] } : status as any;
       }
     } else {
-      where.status = 'PUBLISHED';
-      // Keep the expiry constraint independent of the search OR below.
-      where.AND = [{ OR: [{ closingDate: null }, { closingDate: { gt: new Date() } }] }];
+      const active = { status: 'PUBLISHED', OR: [{ closingDate: null }, { closingDate: { gt: new Date() } }] };
+      where.AND = [includeClosed
+        ? { OR: [active, { status: 'CLOSED', publishedAt: { not: null } }] }
+        : active];
     }
 
     if (req.query.assignedOnly === 'true' && isRecruiter && currentUserId) {
