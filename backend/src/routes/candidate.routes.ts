@@ -1,6 +1,7 @@
 import { Router, RequestHandler } from 'express';
 import {
   getCandidates,
+  canAccessCandidate,
   createCandidate,
   getCandidateById,
   updateCandidate,
@@ -48,25 +49,6 @@ import { readDriveResume } from '../services/storage.service';
 
 const router = Router();
 
-// Initially restrict private resume access to active administrators.
-router.get('/:id/resume', authenticateJwt, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res, next) => {
-  try {
-    const user = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { isActive: true, role: true } });
-    if (!user?.isActive || !['SUPER_ADMIN', 'ADMIN'].includes(user.role)) {
-      res.status(403).json({ success: false, message: 'Access denied' }); return;
-    }
-    const candidate = await prisma.candidate.findUnique({ where: { id: req.params.id }, select: { resumeUrl: true } });
-    if (!candidate?.resumeUrl?.startsWith('drive:')) {
-      res.status(404).json({ success: false, message: 'Resume unavailable; please upload again' }); return;
-    }
-    const file = await readDriveResume(candidate.resumeUrl);
-    res.set('Cache-Control', 'private, no-store');
-    res.set('X-Content-Type-Options', 'nosniff');
-    res.attachment('resume' + file.ext);
-    res.send(file.bytes);
-  } catch (error) { next(error); }
-});
-
 const requireCurrentDirectoryAccount: RequestHandler = async (req, res, next) => {
   try {
     const user = shouldReadFromFirestore('auth') ? await findFirestoreUserById(req.user!.userId) :
@@ -78,6 +60,27 @@ const requireCurrentDirectoryAccount: RequestHandler = async (req, res, next) =>
     next();
   } catch (error) { next(error); }
 };
+
+// Private resume: admin access and strictly ownership-scoped recruiter access.
+router.get('/:id/resume', authenticateJwt,
+  requireRoles('SUPER_ADMIN', 'ADMIN', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount, requirePermission('candidates'), requireRecruiterPermission('candidates'),
+  async (req, res, next) => {
+    try {
+      if (!(await canAccessCandidate(req, req.params.id))) {
+        res.status(403).json({ success: false, message: 'Access denied' }); return;
+      }
+      const candidate = await prisma.candidate.findUnique({ where: { id: req.params.id }, select: { resumeUrl: true } });
+      if (!candidate?.resumeUrl?.startsWith('drive:')) {
+        res.status(404).json({ success: false, message: 'Resume unavailable; please upload again' }); return;
+      }
+      const file = await readDriveResume(candidate.resumeUrl);
+      res.set('Cache-Control', 'private, no-store');
+      res.set('X-Content-Type-Options', 'nosniff');
+      res.attachment('resume' + file.ext);
+      res.send(file.bytes);
+    } catch (error) { next(error); }
+  });
 
 // Cheap authorization-checked change token for in-memory directory snapshots.
 router.get('/revision', authenticateJwt,

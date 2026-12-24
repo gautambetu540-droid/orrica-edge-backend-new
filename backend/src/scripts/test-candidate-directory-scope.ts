@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import candidateRoutes from '../routes/candidate.routes';
 import { prisma } from '../prisma/client';
 import { canAccessCandidate, checkDuplicateCandidate, getCandidateChanges } from '../controllers/candidate.controller';
 
@@ -23,6 +24,8 @@ const match = (row:any, where:any): boolean => {
 const originalUser = prisma.user.findUnique;
 const originalFirst = prisma.candidate.findFirst;
 const originalMany = prisma.candidate.findMany;
+const originalCandidateUnique = prisma.candidate.findUnique;
+const originalPermissions = prisma.recruiterPermission.findUnique;
 (async () => {
   try {
     prisma.user.findUnique = (async () => ({ recruiterId:'REC-001' })) as any;
@@ -41,11 +44,33 @@ const originalMany = prisma.candidate.findMany;
     assert(!JSON.stringify(body).includes(other.phone));
     await getCandidateChanges({user,query:{}} as any,res,next);
     assert.deepEqual(body.data.changes.map((c:any)=>c.id),['own']);
-    console.log('PASS: exact recruiter scope, fail-closed unassigned access, duplicate privacy, scoped changes');
+    // Execute the real resume route's authorization chain (JWT verified upstream).
+    const resumeRoute = (candidateRoutes as any).stack.find((layer:any)=>layer.route?.path==='/:id/resume').route;
+    const runResume = (role:string, id:string, active=true, permitted=true) => new Promise<number>((resolve,reject)=>{
+      prisma.user.findUnique = (async () => ({ recruiterId:'REC-001',role,isActive:active })) as any;
+      prisma.recruiterPermission.findUnique = (async () => ({ candidates:permitted })) as any;
+      prisma.candidate.findUnique = (async () => null) as any; // authorized test record has no stored resume
+      const req:any={user:{...user,role},params:{id}};
+      let status=200;
+      const res:any={set(){return this},status(n:number){status=n;return this},json(){resolve(status);return this}};
+      let i=1; // authenticateJwt has already resolved the mocked staff principal
+      const next=(err?:any)=>{if(err){reject(err);return;} const handler=resumeRoute.stack[i++]?.handle;if(!handler){reject(new Error('Resume chain did not respond'));return;} Promise.resolve(handler(req,res,next)).catch(reject);};
+      next();
+    });
+    assert.equal(await runResume('RECRUITER','other'),403);
+    assert.equal(await runResume('RECRUITER','unowned'),403);
+    assert.equal(await runResume('RECRUITER','own'),404); // passed authorization, no resume in mock
+    assert.equal(await runResume('RECRUITER','own',false),403);
+    assert.equal(await runResume('RECRUITER','own',true,false),403);
+    assert.equal(await runResume('CANDIDATE','own'),403);
+    assert.equal(await runResume('ADMIN','other'),404);
+    console.log('PASS: exact recruiter scope, fail-closed unassigned access, duplicate privacy, scoped changes, and private resume authorization');
   } finally {
     prisma.user.findUnique=originalUser;
     prisma.candidate.findFirst=originalFirst;
     prisma.candidate.findMany=originalMany;
+    prisma.candidate.findUnique=originalCandidateUnique;
+    prisma.recruiterPermission.findUnique=originalPermissions;
     await prisma.$disconnect();
   }
 })().catch(e=>{console.error(e);process.exitCode=1});
