@@ -1,3 +1,4 @@
+import { resolveApplicationClients } from '../services/confidentialClient.service';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { prisma } from '../prisma/client';
@@ -366,7 +367,7 @@ export const getApplications = async (req: Request, res: Response, next: NextFun
       });
 
       sendSuccess(res, {
-        applications,
+        applications: await resolveApplicationClients(applications, req.user),
         pagination: {
           total,
           page: pageNum,
@@ -481,7 +482,7 @@ export const getApplications = async (req: Request, res: Response, next: NextFun
     ]);
 
     sendSuccess(res, {
-      applications,
+      applications: await resolveApplicationClients(applications, req.user),
       pagination: {
         total,
         page: pageNum,

@@ -438,10 +438,6 @@ export function buildBackendJobPostingJsonLd(job: any): Record<string, any> | nu
   if (!slug || !title || !Number.isFinite(posted) || !jobDescriptionText(job).trim()
     || (!loc.isRemote && !loc.addressLocality)) return null;
 
-  const companyName = String(job.client?.companyName || job.clientName || '').trim();
-  const isConfidential = !companyName || /^confidential$/i.test(companyName) || job.client?.industry === 'Legacy Recruitment Data';
-  const companyWebsite = job.client?.website?.trim();
-  const companyLogo = job.client?.logoUrl?.trim();
   const pay = `${job.salaryText || ''} ${jobDescriptionText(job)}`;
   const salary = job.ctc?.trim() || /\b(?:ctc|cost to company)\b/i.test(pay)
     || /\b(?:in[- ]hand|take[- ]home|stipend)\b/i.test(job.salaryText || '') || hasConflictingJobSalary(job)
@@ -463,9 +459,7 @@ export function buildBackendJobPostingJsonLd(job: any): Record<string, any> | nu
     employmentType: empType,
     hiringOrganization: {
       '@type': 'Organization',
-      name: isConfidential ? 'confidential' : companyName,
-      ...(!isConfidential && /^https?:\/\//i.test(companyWebsite || '') ? { sameAs: companyWebsite } : {}),
-      ...(!isConfidential && /^https?:\/\//i.test(companyLogo || '') ? { logo: companyLogo } : {}),
+      name: 'confidential',
     },
     directApply: true,
     url: getGoogleJobUrl(slug),

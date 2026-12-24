@@ -1,3 +1,4 @@
+import { resolveApplicationClients } from '../services/confidentialClient.service';
 import { computeWorkingDays, normalizeClientName, validateSelectionDates } from '../utils/workingDays';
 import { maskCandidateForRole, maskCandidatesListForRole, maskPhone, maskEmail } from '../utils/masking';
 import { buildSubAdminCandidateFilter } from '../utils/subAdminScoping';
@@ -690,7 +691,7 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
         parseDate,
       });
       const enrichedCandidates = await enrichCandidatesWithRecruiters(candidates);
-      const maskedCandidates = maskCandidatesListForRole(enrichedCandidates, req.user?.role);
+      const maskedCandidates = maskCandidatesListForRole(await resolveApplicationClients(enrichedCandidates, req.user), req.user?.role);
 
       sendSuccess(res, {
         candidates: maskedCandidates,
@@ -1207,7 +1208,7 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
       return { ...candidate, voiceScore: typeof score === 'number' ? score : null, voiceState: latest?.status };
     });
     const enrichedCandidates = await enrichCandidatesWithRecruiters(directoryRows);
-    const maskedCandidates = maskCandidatesListForRole(enrichedCandidates, userRole);
+    const maskedCandidates = maskCandidatesListForRole(await resolveApplicationClients(enrichedCandidates, req.user), userRole);
 
     sendSuccess(res, {
       candidates: maskedCandidates,
@@ -1913,7 +1914,8 @@ export const getCandidateById = async (req: Request, res: Response, next: NextFu
     }
 
     const [enrichedCandidate] = await enrichCandidatesWithRecruiters([candidate]);
-    const maskedCandidate = maskCandidateForRole(enrichedCandidate, req.user?.role);
+    const [scopedCandidate] = await resolveApplicationClients([enrichedCandidate], req.user);
+    const maskedCandidate = maskCandidateForRole(scopedCandidate, req.user?.role);
     sendSuccess(res, { candidate: maskedCandidate });
   } catch (err) {
     next(err);
@@ -2212,7 +2214,7 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
       let effectiveClientId = clientId || existing.clientId;
       if (!effectiveClientName && !effectiveClientId) {
         const appClient = (existing as any).applications?.[0]?.job?.client?.companyName;
-        effectiveClientName = appClient ? String(appClient).trim() : 'Digitide Solutions';
+        effectiveClientName = appClient ? String(appClient).trim() : '';
       }
 
       // 2. Recruiter assignment check & resolution (Keep existing recruiters; default to owner/creator if missing)
@@ -2375,44 +2377,7 @@ export const updateCandidate = async (req: Request, res: Response, next: NextFun
           },
         });
 
-        if (!dbClient) {
-          const clientDefaults: Record<string, any> = {
-            'Digitide Solutions': {
-              industry: 'IT Services & Consulting',
-              contactPerson: 'Operations Lead',
-              contactEmail: 'contact@digitidesolutions.com',
-              contactPhone: '+91 98765 43210',
-              location: 'Patna, Bihar, India',
-            },
-            'Radical Minds': {
-              industry: 'BPO / IT Enabled Services',
-              contactPerson: 'Talent Acquisition Lead',
-              contactEmail: 'careers@radicalminds.net',
-              contactPhone: '+91 98765 43211',
-              location: 'Gurugram / Patna, India',
-            },
-          };
-
-          const defaults = clientDefaults[resolvedCanonicalClientName] || {
-            industry: 'Enterprise Technology & Services',
-            contactPerson: 'Corporate Account Manager',
-            contactEmail: `contact@${resolvedCanonicalClientName.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`,
-            contactPhone: '+91 98765 43210',
-            location: 'Corporate HQ',
-          };
-
-          dbClient = await tx.client.create({
-            data: {
-              companyName: resolvedCanonicalClientName,
-              industry: defaults.industry,
-              contactPerson: defaults.contactPerson,
-              contactEmail: defaults.contactEmail,
-              contactPhone: defaults.contactPhone,
-              status: 'ACTIVE',
-              address: defaults.location,
-            },
-          });
-        }
+        if (!dbClient) throw new Error('Select an existing client before recording a client association.');
 
         candidateData.clientId = dbClient.id;
         candidateData.clientName = resolvedCanonicalClientName;
@@ -2754,7 +2719,7 @@ export const recruiterSubmitCandidate = async (req: Request, res: Response, next
     const job: any = useFirestore
       ? await findFirestoreJobByIdOrCode(jobId)
       : await prisma.job.findUnique({
-          where: { id: jobId },
+          where: { id: jobId, ...(['RECRUITER', 'FREELANCE_RECRUITER'].includes(req.user!.role) ? { assignedRecruiters: { some: { id: userId } } } : {}) },
           select: {
             id: true,
             title: true,

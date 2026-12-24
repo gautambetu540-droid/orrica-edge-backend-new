@@ -33,6 +33,7 @@ const slugify = (text: string): string => {
  */
 export const getClients = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    res.set('Cache-Control', 'private, no-store');
     const { all, search } = req.query;
     const userRole = req.user?.role;
     const canSeeAll = (userRole === 'SUPER_ADMIN' || userRole === 'ADMIN') && String(all).toLowerCase() === 'true';
@@ -107,6 +108,7 @@ export const getClients = async (req: Request, res: Response, next: NextFunction
  */
 export const createClient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user || req.user.role !== 'SUPER_ADMIN' || !(await prisma.user.findFirst({ where: { id: req.user.userId, role: 'SUPER_ADMIN', isActive: true }, select: { id: true } }))) { sendError(res, 'Super Admin access required.', 403); return; }
     const parsed = createClientSchema.parse(req.body);
 
     if (useFirestoreClients()) {

@@ -1,3 +1,4 @@
+import { scopedJob } from '../utils/confidentialClient';
 import { requireFirestoreDb as assignmentFirestoreDb } from '../config/firebase';
 import { listAssignedFirestoreJobIds } from '../repositories/firestoreRecruiterJobRepository';
 import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
@@ -388,6 +389,11 @@ export const getRecruiterJobs = async (
             location: true,
             status: true,
             publishedAt: true,
+            closingDate: true,
+            department: true, category: true, workMode: true, employmentType: true,
+            salaryMin: true, salaryMax: true, salaryText: true, experienceMin: true, experienceMax: true,
+            vacancies: true, skills: true, contentHtml: true,
+            client: { select: { id: true, companyName: true } },
           },
         },
       },
@@ -423,7 +429,7 @@ export const getRecruiterJobs = async (
 
     sendSuccess(res, {
       recruiterId: recruiter.recruiterId,
-      jobs: recruiter.assignedJobs,
+      jobs: recruiter.assignedJobs.map(job => scopedJob(job, req.user?.role, req.user?.userId === recruiter.id)),
       jobIds: recruiter.assignedJobs.map((job) => job.id),
     });
   } catch (err) {

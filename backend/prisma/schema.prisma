@@ -256,8 +256,9 @@ model Job {
   jobCode              String         @unique
   title                String
   slug                 String         @unique
-  clientId             String
-  client               Client         @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  clientId             String?
+  client               Client?        @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  processName          String?
   department           String
   category             String
   location             String
