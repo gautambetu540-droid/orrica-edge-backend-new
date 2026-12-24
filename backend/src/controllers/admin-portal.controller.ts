@@ -1,3 +1,4 @@
+import { publicJob } from '../utils/confidentialClient';
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -151,7 +152,7 @@ export const getAdminPortalData = async (req: Request, res: Response, next: Next
       }));
     });
 
-    const mappedAuditLogs = auditLogs.map((log: any) => ({
+    const mappedAuditLogs = auditLogs.filter((log: any) => req.user!.role !== 'SUB_ADMIN' || log.module !== 'confidential_clients').map((log: any) => ({
       id: log.id,
       userId: log.userId,
       actorName: log.user?.fullName || log.user?.email || 'System User',
@@ -172,9 +173,9 @@ export const getAdminPortalData = async (req: Request, res: Response, next: Next
     }));
 
     sendSuccess(res, {
-      clients,
+      clients: req.user!.role === 'SUB_ADMIN' ? [] : clients,
       candidates,
-      jobs,
+      jobs: req.user!.role === 'SUB_ADMIN' ? jobs.map(publicJob) : jobs,
       recruiters,
       interviews,
       assessments,
@@ -196,6 +197,7 @@ export const getAdminPortalData = async (req: Request, res: Response, next: Next
 
 export const getAuditLogs = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (req.user?.role === 'SUB_ADMIN') { sendError(res, 'Administrator access required.', 403); return; }
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '25'), 10) || 25));
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';

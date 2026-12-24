@@ -32,9 +32,6 @@ export const getJobPostingJsonLd = async (req: Request, res: Response, next: Nex
               },
             ],
           },
-          include: {
-            client: true,
-          },
         });
 
     if (!job) {

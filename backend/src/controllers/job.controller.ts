@@ -1,3 +1,4 @@
+import { publicJob, scopedJob } from '../utils/confidentialClient';
 import { publicEntry } from '../utils/live';
 import { getProductionWritePauseState } from '../middlewares/production-write-pause.middleware';
 import { findFirestorePublicJob } from '../repositories/firestorePublicJobDetailRepository';
@@ -142,7 +143,8 @@ const normalizeJobNumericFields = (body: Record<string, any>) => {
 
 const createJobSchema = z.object({
   title: z.string().trim().min(3),
-  clientId: z.string().uuid(),
+  clientId: z.string().uuid().nullable().optional(),
+  processName: z.string().trim().max(160).nullable().optional(),
   // These fields are optional in the Job Editor UI. Keep safe backend defaults
   // so a valid candidate-facing job is not rejected just because the editor
   // does not expose department/category as required inputs.
@@ -276,7 +278,8 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const limitNum = Math.min(100, Math.max(1, parseInt(limit as string, 10)));
     const skip = (pageNum - 1) * limitNum;
 
-    const userRole = req.user?.role;
+    const userRole = req.query.public === 'true' ? undefined : req.user?.role;
+    res.set('Cache-Control', 'private, no-store');
     const currentUserId = req.user?.userId;
     const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN' || userRole === 'SUB_ADMIN';
     const isRecruiter = userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER';
@@ -284,18 +287,19 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const isStaff = isAdmin || isRecruiter || isTeamLeader;
 
     if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_LIST_ENABLED === 'true') {
-      sendSuccess(res, await listFirestorePublicJobs({search,department,category,location,workMode,employmentType}, pageNum || 1, limitNum || 10));
+      const result = await listFirestorePublicJobs({search,department,category,location,workMode,employmentType}, pageNum || 1, limitNum || 10);
+      sendSuccess(res, { ...result, jobs: result.jobs.map(publicJob) });
       return;
     }
 
     const scope = isAdmin ? req.user!.role : isRecruiter ? `recruiter:${currentUserId}` : isTeamLeader ? `tl:${currentUserId}` : 'public';
     const includeClosed = req.query.includeClosed === 'true';
-    const cacheKey = `jobs:${scope}:${includeClosed ? 'directory' : 'active'}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
+    const cacheKey = `jobs:confidential-v2:${scope}:${includeClosed ? 'directory' : 'active'}:${search || ''}:${department || ''}:${category || ''}:${location || ''}:${workMode || ''}:${employmentType || ''}:${isStaff ? (status || 'PUBLISHED') : 'PUBLISHED'}:${req.query.assignedOnly || ''}:${pageNum}:${limitNum}`;
     const shared = scope === 'public' ? await publicEntry('jobs', cacheKey) : null;
-    const cachedData = (shared ? shared.value : cache.get(cacheKey));
+    const cachedData = isStaff ? null : (shared ? shared.value : cache.get(cacheKey));
     if (cachedData && (isStaff || !(cachedData as any).jobs?.some((job: any) =>
       job.closingDate && new Date(job.closingDate).getTime() <= Date.now()))) {
-      sendSuccess(res, cachedData);
+      sendSuccess(res, { ...cachedData as any, jobs: (cachedData as any).jobs.map(publicJob) });
       return;
     }
 
@@ -308,14 +312,15 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
         workMode: typeof workMode === 'string' ? workMode : undefined,
         employmentType: typeof employmentType === 'string' ? employmentType : undefined,
         status: typeof status === 'string' ? status : 'PUBLISHED',
-        assignedOnly: req.query.assignedOnly === 'true',
+        assignedOnly: isRecruiter || req.query.assignedOnly === 'true',
         page: pageNum || 1,
         limit: limitNum || 10,
         userRole,
         currentUserId,
       });
-      if (shared) shared.save(result, 60); else cache.set(cacheKey, result, 60);
-      sendSuccess(res, result);
+      const sanitized = { ...result, jobs: result.jobs.map((job: any) => scopedJob(job, userRole)) };
+      if (shared) shared.save(sanitized, 60); else if (!isStaff) cache.set(cacheKey, sanitized, 60);
+      sendSuccess(res, sanitized);
       return;
     }
 
@@ -331,7 +336,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
         : active];
     }
 
-    if (req.query.assignedOnly === 'true' && isRecruiter && currentUserId) {
+    if (isRecruiter && currentUserId) {
       where.assignedRecruiters = { some: { id: currentUserId } };
     } else if (req.query.assignedOnly === 'true' && isTeamLeader && currentUserId) {
       where.assignedRecruiters = {
@@ -392,8 +397,9 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
           publishedAt: true,
           closingDate: true,
           createdAt: true,
+          processName: true,
           client: {
-            select: { id: true, companyName: true, industry: true },
+            select: { id: true, companyName: true },
           },
         },
       }),
@@ -402,7 +408,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     const mappedJobs = jobs.map((j) => {
       const cleanDesc = (j.contentHtml || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
       return {
-        ...j,
+        ...scopedJob(j, userRole, isRecruiter),
         descriptionHtml: j.contentHtml || '',
         description: cleanDesc,
       };
@@ -419,7 +425,7 @@ export const getJobs = async (req: Request, res: Response, next: NextFunction): 
     };
 
     // Cache result for 60 seconds
-    if (shared) shared.save(result, 60); else cache.set(cacheKey, result, 60);
+    if (shared) shared.save(result, 60); else if (!isStaff) cache.set(cacheKey, result, 60);
 
     sendSuccess(res, result);
   } catch (err) {
@@ -447,23 +453,24 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
   try {
     const { slug } = req.params;
 
-    const userRole = req.user?.role;
+    const userRole = req.query.public === 'true' ? undefined : req.user?.role;
+    res.set('Cache-Control', 'private, no-store');
     const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN' || userRole === 'SUB_ADMIN';
     const isRecruiter = userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER';
     const isStaff = isAdmin || isRecruiter || userRole === 'TEAM_LEADER';
     if (!isStaff && process.env.NODE_ENV !== 'production' && process.env.FIRESTORE_JOB_DETAIL_ENABLED === 'true') {
       const job = await findFirestorePublicJob(slug, buildJobLookupAliases(slug));
       if (!job) { sendError(res, 'Job not found', 404); return; }
-      sendSuccess(res, { job });
+      sendSuccess(res, { job: publicJob(job) });
       return;
     }
     const scope = isAdmin ? req.user!.role : isStaff ? `staff:${req.user!.userId}` : 'public';
-    const cacheKey = `job:slug:${slug}:${scope}`;
+    const cacheKey = `job:slug:confidential-v2:${slug}:${scope}`;
     const shared = scope === 'public' ? await publicEntry('jobs', cacheKey) : null;
-    const cachedJob = (shared ? shared.value : cache.get(cacheKey)) as unknown as ({ id: string } & Record<string, unknown>) | null;
+    const cachedJob = (isStaff ? null : shared ? shared.value : cache.get(cacheKey)) as unknown as ({ id: string } & Record<string, unknown>) | null;
     if (cachedJob) {
       if (getProductionWritePauseState() !== 'open') {
-        sendSuccess(res, { job: cachedJob });
+        sendSuccess(res, { job: publicJob(cachedJob) });
         return;
       }
       if (shouldReadFromFirestore('jobs')) {
@@ -472,7 +479,7 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
         // View counts must not change the content modification date used by the sitemap.
         prisma.$executeRaw`UPDATE "jobs" SET "views" = "views" + 1 WHERE "id" = ${cachedJob.id}`.catch(() => {});
       }
-      sendSuccess(res, { job: cachedJob });
+      sendSuccess(res, { job: publicJob(cachedJob) });
       return;
     }
 
@@ -482,11 +489,12 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
         sendError(res, 'Job not found', 404);
         return;
       }
-      if (shared) shared.save(formattedJob, 120); else cache.set(cacheKey, formattedJob, 120);
+      const sanitized = scopedJob(formattedJob, userRole);
+      if (shared) shared.save(sanitized, 120); else if (!isStaff) cache.set(cacheKey, sanitized, 120);
       if (getProductionWritePauseState() === 'open') {
         void incrementFirestoreJobView(String(formattedJob.id));
       }
-      sendSuccess(res, { job: formattedJob });
+      sendSuccess(res, { job: sanitized });
       return;
     }
 
@@ -501,6 +509,7 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
               { jobCode: { in: lookupValues } },
             ],
           },
+          ...(isRecruiter ? [{ assignedRecruiters: { some: { id: req.user!.userId } } }] : []),
           ...(isStaff ? [] : [{ status: { in: ['PUBLISHED', 'FILLED', 'CLOSED', 'ARCHIVED'] as ('PUBLISHED' | 'FILLED' | 'CLOSED' | 'ARCHIVED')[] } }]),
         ],
       },
@@ -518,13 +527,13 @@ export const getJobBySlug = async (req: Request, res: Response, next: NextFuncti
 
     const cleanDesc = (job.contentHtml || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     const formattedJob = {
-      ...job,
+      ...scopedJob(job, userRole, isRecruiter),
       descriptionHtml: job.contentHtml || '',
       description: cleanDesc,
     };
 
     // Cache single job for 120 seconds
-    if (shared) shared.save(formattedJob, 120); else cache.set(cacheKey, formattedJob, 120);
+    if (shared) shared.save(formattedJob, 120); else if (!isStaff) cache.set(cacheKey, formattedJob, 120);
 
     // Asynchronous view increment (Fire and forget)
     if (getProductionWritePauseState() === 'open') {
@@ -580,6 +589,12 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
     });
 
     const userId = req.user!.userId;
+    if (data.clientId && (req.user!.role !== "SUPER_ADMIN" || !(await prisma.user.findFirst({ where: { id: userId, role: "SUPER_ADMIN", isActive: true }, select: { id: true } })))) {
+      sendError(res, "Only Super Admin may assign a client.", 403); return;
+    }
+    if (data.clientId && !(await prisma.client.findUnique({ where: { id: data.clientId }, select: { id: true } }))) {
+      sendError(res, "Selected client not found", 404); return;
+    }
 
     if (data.status === 'PUBLISHED' && data.closingDate && data.closingDate.getTime() <= Date.now()) {
       sendError(res, 'Choose a future closing date before publishing.', 400);
@@ -596,8 +611,8 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
     let newJob: any;
 
     if (shouldReadFromFirestore('jobs')) {
-      const clientMap = await fetchDocsByIds(FIRESTORE_COLLECTIONS.clients, [data.clientId]);
-      if (!clientMap.has(data.clientId)) {
+      const clientMap = await fetchDocsByIds(FIRESTORE_COLLECTIONS.clients, data.clientId ? [data.clientId] : []);
+      if (data.clientId && !clientMap.has(data.clientId)) {
         sendError(res, 'Selected client not found', 404);
         return;
       }
@@ -628,7 +643,8 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
         try {
           const now = new Date();
           const defaultClosing = data.closingDate ?? (data.status === 'PUBLISHED' ? new Date(now.getTime() + 30 * 86400_000) : null);
-          newJob = await prisma.job.create({
+          newJob = await prisma.$transaction(async tx => {
+          const created = await tx.job.create({
             data: {
               ...data,
               jobCode,
@@ -637,6 +653,10 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
               publishedAt: data.status === 'PUBLISHED' ? now : null,
               closingDate: defaultClosing,
             },
+            include: { client: { select: { id: true, companyName: true } } },
+          });
+          if (created.clientId) await tx.auditLog.create({ data: { userId, action: 'JOB_CLIENT_ASSIGNED', module: 'confidential_clients', entity: 'Job', entityId: created.id, oldValue: { clientId: null }, newValue: { clientId: created.clientId } } });
+          return created;
           });
           break;
         } catch (error: any) {
@@ -658,7 +678,7 @@ export const createJob = async (req: Request, res: Response, next: NextFunction)
     if (newJob.status === 'PUBLISHED' && (!newJob.closingDate || new Date(newJob.closingDate).getTime() > Date.now())) {
       notifyJobUrlUpdated(newJob.slug);
     }
-    sendSuccess(res, { job: newJob }, 'Job created successfully', 201);
+    sendSuccess(res, { job: scopedJob(newJob, req.user?.role) }, 'Job created successfully', 201);
   } catch (err) {
     next(err);
   }
@@ -691,12 +711,14 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
     const body = req.body || {};
     const updateData: any = {};
 
+    if (body.processName !== undefined && !z.string().trim().max(160).nullable().safeParse(body.processName).success) { sendError(res, 'Invalid process name.', 400); return; }
     if (body.minimumEnglish != null && !['Basic','Elementary','Intermediate','Upper Intermediate','Advanced','Proficient'].includes(body.minimumEnglish)) {
       sendError(res, 'Invalid minimum English level.', 400);
       return;
     }
     const scalarFields = [
       'title',
+      'processName',
       'slug',
       'department',
       'category',
@@ -767,79 +789,21 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       updateData.salaryMax = normalized.salaryMax;
     }
 
-    // Frontend sends clientId; relation updates resolve clientId.
-    if (body.clientId !== undefined && body.clientId !== null && body.clientId !== '') {
-      const clientId = String(body.clientId).trim();
-
-      if (shouldReadFromFirestore('jobs')) {
-        const resolvedClientId = await resolveOrCreateFirestoreClientId(
-          clientId,
-          body.clientName,
-          body.department
-        );
-        if (!resolvedClientId) {
-          sendError(res, 'Selected client not found. Please choose an active client from the dropdown.', 400);
-          return;
+    if (body.clientId !== undefined) {
+      const requested = body.clientId === '' ? null : body.clientId;
+      if (body.expectedClientId !== undefined && body.expectedClientId !== existing.clientId) { sendError(res, 'Client association changed concurrently. Refresh and retry.', 409); return; }
+      if (requested !== existing.clientId) {
+        if (req.user?.role !== 'SUPER_ADMIN' || !(await prisma.user.findFirst({ where: { id: req.user.userId, role: 'SUPER_ADMIN', isActive: true }, select: { id: true } }))) {
+          sendError(res, 'Only Super Admin may change the confidential client.', 403); return;
         }
-        delete updateData.client;
-        updateData.clientId = resolvedClientId;
-      } else {
-        const isClientUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId);
-
-        let client = null;
-
-        if (isClientUuid) {
-          client = await prisma.client.findUnique({
-            where: { id: clientId },
-            select: { id: true },
-          });
+        if (shouldReadFromFirestore('jobs')) {
+          sendError(res, 'Confidential client updates require the PostgreSQL datastore.', 503); return;
         }
-
-        // Fallback: match by companyName if client was selected by name or legacy seed ID
-        if (!client) {
-          const candidateName = String(body.clientName || clientId.replace(/^cli-/, '')).trim();
-          if (candidateName) {
-            client = await prisma.client.findFirst({
-              where: {
-                OR: [
-                  { companyName: { equals: candidateName, mode: 'insensitive' } },
-                  { companyName: { contains: candidateName, mode: 'insensitive' } },
-                ],
-              },
-              select: { id: true },
-            });
-          }
+        if (requested !== null && (!z.string().uuid().safeParse(requested).success ||
+          !(await prisma.client.findUnique({ where: { id: requested }, select: { id: true } })))) {
+          sendError(res, 'Selected client not found.', 400); return;
         }
-
-        // Auto-provision if client record is missing in database
-        if (!client) {
-          const fallbackName = String(body.clientName || (clientId.startsWith('cli-') ? clientId.replace(/^cli-/, '') : clientId)).trim();
-          if (fallbackName && fallbackName.length >= 2) {
-            try {
-              client = await prisma.client.create({
-                data: {
-                  companyName: fallbackName,
-                  industry: String(body.department || 'General').trim(),
-                  status: 'ACTIVE',
-                  contactPerson: 'Corporate HR',
-                  contactEmail: `contact@${fallbackName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'company'}.internal`,
-                  contactPhone: '+91 99999 99999',
-                },
-                select: { id: true },
-              });
-            } catch (createErr) {
-              console.warn('[updateJob] Auto-provision client notice:', createErr);
-            }
-          }
-        }
-
-        if (!client) {
-          sendError(res, 'Selected client not found. Please choose an active client from the dropdown.', 400);
-          return;
-        }
-
-        delete updateData.client;
-        updateData.clientId = client.id;
+        updateData.clientId = requested;
       }
     }
 
@@ -889,8 +853,9 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
       };
     } else {
       try {
-        updatedJob = await prisma.job.update({
-          where: { id: existing.id },
+        updatedJob = await prisma.$transaction(async tx => {
+        const updated = await tx.job.update({
+          where: { id: existing.id, ...(updateData.clientId !== undefined ? { clientId: existing.clientId } : {}) },
           data: updateData,
           include: {
             client: {
@@ -898,7 +863,14 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
             },
           },
         });
+        if (updateData.clientId !== undefined) await tx.auditLog.create({ data: {
+          userId: req.user!.userId, action: 'JOB_CLIENT_CHANGED', module: 'confidential_clients', entity: 'Job', entityId: existing.id,
+          oldValue: { clientId: existing.clientId }, newValue: { clientId: updateData.clientId },
+        } });
+        return updated;
+        });
       } catch (updateErr: any) {
+        if (updateErr?.code === 'P2025') { sendError(res, 'Job changed concurrently. Refresh and retry.', 409); return; }
         console.error('[updateJob] Prisma update failure:', {
           jobId: existing.id,
           updateData,
@@ -910,7 +882,7 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
 
     // Invalidate every cached jobs-list variant after any update.
     cache.del('jobs:');
-    cache.del('job:slug:' + existing.slug);
+    cache.del('job:slug:');
 
     if (updatedJob.slug && updatedJob.slug !== existing.slug) {
       cache.del('job:slug:' + updatedJob.slug);
@@ -922,7 +894,7 @@ export const updateJob = async (req: Request, res: Response, next: NextFunction)
     } else if (existing.status === 'PUBLISHED') {
       notifyJobUrlDeleted(updatedJob.slug);
     }
-    sendSuccess(res, { job: updatedJob }, 'Job updated successfully');
+    sendSuccess(res, { job: scopedJob(updatedJob, req.user?.role) }, 'Job updated successfully');
   } catch (err) {
     next(err);
   }
@@ -962,7 +934,7 @@ export const deleteJob = async (req: Request, res: Response, next: NextFunction)
 
     // Invalidate every cached jobs-list variant after deletion.
     cache.del('jobs:');
-    if (existing?.slug) cache.del(`job:slug:${existing.slug}`);
+    if (existing?.slug) cache.del('job:slug:');
 
     if (existing?.slug) {
       notifyJobUrlDeleted(existing.slug);
