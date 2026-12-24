@@ -306,6 +306,21 @@ const buildDateFilter = (from?: Date, to?: Date) => {
 // Admin gets the complete candidate database.
 // Team Leader sees all candidates in their pod.
 // Recruiters see only their owned, sourced, created, or assigned candidates.
+// Exact, immutable recruiter identifiers only: no display-name or email fallbacks.
+const recruiterOwnershipConditions = (ids: string[]) => ids.flatMap(rId => [
+  { sourcingRecruiterId: rId },
+  { ownerRecruiterId: rId },
+  { createdById: rId },
+  { applications: { some: { recruiterId: rId } } },
+  { assignedRecruiterIds: { has: rId } },
+  { tags: { has: `assignedRecruiter:${rId}` } },
+]);
+
+const resolveRecruiterIdentifiers = async (userId: string): Promise<string[]> => {
+  const u = await prisma.user.findUnique({ where: { id: userId }, select: { recruiterId: true } });
+  return Array.from(new Set([userId, u?.recruiterId].filter(Boolean) as string[]));
+};
+
 export const canAccessCandidate = async (req: Request, candidateIdentifier: string): Promise<boolean> => {
   if (shouldReadFromFirestore('candidates')) {
     return canUserAccessFirestoreCandidate(req, candidateIdentifier);
@@ -362,30 +377,7 @@ export const canAccessCandidate = async (req: Request, candidateIdentifier: stri
   }
 
   if (user.role === 'RECRUITER' || user.role === 'FREELANCE_RECRUITER') {
-    let rIds = [user.userId];
-    try {
-      const u = await prisma.user.findUnique({
-        where: { id: user.userId },
-        select: { id: true, recruiterId: true },
-      });
-      if (u?.recruiterId) rIds.push(u.recruiterId);
-    } catch {
-      // non-blocking fallback
-    }
-    rIds = Array.from(new Set(rIds.filter(Boolean)));
-
-    const conditions: any[] = [];
-    for (const rId of rIds) {
-      conditions.push(
-        { sourcingRecruiterId: rId },
-        { ownerRecruiterId: rId },
-        { createdById: rId },
-        { applications: { some: { recruiterId: rId } } },
-        { assignedRecruiterIds: { has: rId } },
-        { tags: { has: `assignedRecruiter:${rId}` } }
-      );
-    }
-
+    const conditions = recruiterOwnershipConditions(await resolveRecruiterIdentifiers(user.userId));
     const accessibleCandidate = await prisma.candidate.findFirst({
       where: {
         OR: candidateIdFilter,
@@ -596,6 +588,10 @@ export const checkDuplicateCandidate = async (
 
     if (dupResult.isDuplicate && dupResult.matchedCandidate) {
       const candidate = dupResult.matchedCandidate;
+      if (!(await canAccessCandidate(req, candidate.id))) {
+        sendSuccess(res, { exists: true, isDuplicate: true, candidate: null });
+        return;
+      }
       sendSuccess(res, {
         exists: true,
         isDuplicate: true,
@@ -840,47 +836,9 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
     const userRole = req.user?.role;
     const currentUserId = req.user?.userId;
 
-    let recruiterUserIds: string[] = [currentUserId].filter(Boolean) as string[];
-    let recUser: any = null;
-    if (currentUserId) {
-      try {
-        recUser = await prisma.user.findUnique({
-          where: { id: currentUserId },
-          select: { id: true, recruiterId: true, email: true, fullName: true },
-        });
-        if (recUser?.recruiterId) {
-          recruiterUserIds.push(recUser.recruiterId);
-        }
-        if (recUser?.email) {
-          recruiterUserIds.push(recUser.email.toLowerCase());
-        }
-      } catch (uErr) {
-        console.warn('[getCandidates] Failed resolving current user recruiterId:', uErr);
-      }
-    }
-    recruiterUserIds = Array.from(new Set(recruiterUserIds));
-
     if (userRole === 'RECRUITER' || userRole === 'FREELANCE_RECRUITER') {
-      const recruiterConditions: any[] = [];
-      for (const rId of recruiterUserIds) {
-        recruiterConditions.push(
-          { sourcingRecruiterId: rId },
-          { ownerRecruiterId: rId },
-          { createdById: rId },
-          { applications: { some: { recruiterId: rId } } },
-          { assignedRecruiterIds: { has: rId } },
-          { tags: { has: `assignedRecruiter:${rId}` } }
-        );
-      }
-      if (recUser?.fullName) {
-        recruiterConditions.push(
-          { sourcingRecruiter: { fullName: { contains: recUser.fullName, mode: 'insensitive' } } },
-          { ownerRecruiter: { fullName: { contains: recUser.fullName, mode: 'insensitive' } } },
-          { createdBy: { fullName: { contains: recUser.fullName, mode: 'insensitive' } } },
-          { applications: { some: { recruiter: { fullName: { contains: recUser.fullName, mode: 'insensitive' } } } } }
-        );
-      }
-      andFilters.push({ OR: recruiterConditions });
+      const recruiterUserIds = await resolveRecruiterIdentifiers(currentUserId || '');
+      andFilters.push({ OR: recruiterOwnershipConditions(recruiterUserIds) });
     } else if (userRole === 'TEAM_LEADER') {
       andFilters.push({
         OR: [
@@ -936,14 +894,6 @@ export const getCandidates = async (req: Request, res: Response, next: NextFunct
           { applications: { some: { recruiterId: rId } } },
           { assignedRecruiterIds: { has: rId } },
           { tags: { has: `assignedRecruiter:${rId}` } }
-        );
-      }
-      if (targetUser?.fullName) {
-        filterConditions.push(
-          { sourcingRecruiter: { fullName: { contains: targetUser.fullName, mode: 'insensitive' } } },
-          { ownerRecruiter: { fullName: { contains: targetUser.fullName, mode: 'insensitive' } } },
-          { createdBy: { fullName: { contains: targetUser.fullName, mode: 'insensitive' } } },
-          { applications: { some: { recruiter: { fullName: { contains: targetUser.fullName, mode: 'insensitive' } } } } }
         );
       }
       andFilters.push({ OR: filterConditions });
@@ -3170,11 +3120,28 @@ export const getCandidateChanges = async (req: Request, res: Response, next: Nex
     const sinceDate = sinceQuery ? new Date(sinceQuery) : new Date(Date.now() - 60 * 1000);
     const validSince = Number.isNaN(sinceDate.getTime()) ? new Date(Date.now() - 60 * 1000) : sinceDate;
 
-    const changes = shouldReadFromFirestore('candidates')
+    const role = req.user?.role;
+    const userId = req.user?.userId || '';
+    const isGlobal = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    let scope: any = {};
+    if (!shouldReadFromFirestore('candidates') && !isGlobal) {
+      if (role === 'RECRUITER' || role === 'FREELANCE_RECRUITER') {
+        scope = { OR: recruiterOwnershipConditions(await resolveRecruiterIdentifiers(userId)) };
+      } else if (role === 'SUB_ADMIN') {
+        scope = await buildSubAdminCandidateFilter(userId);
+      } else if (role === 'TEAM_LEADER') {
+        scope = { OR: [
+          { teamLeaderId: userId }, { sourcingRecruiter: { teamLeaderId: userId } },
+          { sourcingRecruiterId: userId }, { ownerRecruiterId: userId },
+        ] };
+      } else { sendError(res, 'Forbidden', 403); return; }
+    }
+
+    let changes = shouldReadFromFirestore('candidates')
       ? await getFirestoreCandidateChangesSince(validSince)
       : await prisma.candidate.findMany({
           where: {
-            updatedAt: { gte: validSince },
+            AND: [{ updatedAt: { gte: validSince } }, scope],
           },
           select: {
             id: true,
@@ -3189,6 +3156,11 @@ export const getCandidateChanges = async (req: Request, res: Response, next: Nex
           orderBy: { updatedAt: 'desc' },
           take: 200,
         });
+
+    if (shouldReadFromFirestore('candidates') && !isGlobal) {
+      const accessible = await Promise.all(changes.map(async c => (await canAccessCandidate(req, c.id)) ? c : null));
+      changes = accessible.filter((c): c is NonNullable<typeof c> => c !== null);
+    }
 
     sendSuccess(
       res,

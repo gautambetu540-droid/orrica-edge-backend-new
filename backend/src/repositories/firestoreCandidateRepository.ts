@@ -580,7 +580,6 @@ export async function listFirestoreCandidatesDirectory(params: {
       [
         params.user?.userId,
         currentUser?.recruiterId,
-        currentUser?.email ? String(currentUser.email).toLowerCase() : null,
       ].filter(Boolean) as string[]
     )
   );
@@ -682,25 +681,15 @@ export async function listFirestoreCandidatesDirectory(params: {
     const tags = Array.isArray(c.tags) ? c.tags.map(String) : [];
 
     if (params.user?.role === 'RECRUITER' || params.user?.role === 'FREELANCE_RECRUITER') {
-      const recNameLower = currentUser?.fullName ? String(currentUser.fullName).toLowerCase() : '';
-      const matched =
-        recruiterUserIds.some(
-          (rId) =>
-            c.sourcingRecruiterId === rId ||
-            c.ownerRecruiterId === rId ||
-            c.createdById === rId ||
-            assignedIds.includes(rId) ||
-            tags.includes(`assignedRecruiter:${rId}`) ||
-            candApps.some((a) => a.recruiterId === rId)
-        ) ||
-        (Boolean(recNameLower) &&
-          (String(candSourcing?.fullName || '').toLowerCase().includes(recNameLower) ||
-            String(candOwner?.fullName || '').toLowerCase().includes(recNameLower) ||
-            String(candCreator?.fullName || '').toLowerCase().includes(recNameLower) ||
-            candApps.some((a) => {
-              const ar = a.recruiterId ? userMap.get(String(a.recruiterId)) : null;
-              return String(ar?.fullName || '').toLowerCase().includes(recNameLower);
-            })));
+      const matched = recruiterUserIds.some(
+        (rId) =>
+          c.sourcingRecruiterId === rId ||
+          c.ownerRecruiterId === rId ||
+          c.createdById === rId ||
+          assignedIds.includes(rId) ||
+          tags.includes(`assignedRecruiter:${rId}`) ||
+          candApps.some((a) => a.recruiterId === rId)
+      );
       if (!matched) return false;
     } else if (params.user?.role === 'TEAM_LEADER') {
       const uid = params.user.userId;
@@ -725,27 +714,15 @@ export async function listFirestoreCandidatesDirectory(params: {
       if (recIdStr.toUpperCase() === 'UNASSIGNED') {
         if (c.ownerRecruiterId || c.sourcingRecruiterId || assignedIds.length > 0) return false;
       } else {
-        const targetNameLower = targetRecUser?.fullName
-          ? String(targetRecUser.fullName).toLowerCase()
-          : '';
-        const matched =
-          targetRecIds.some(
-            (rId) =>
-              c.ownerRecruiterId === rId ||
-              c.sourcingRecruiterId === rId ||
-              c.createdById === rId ||
-              assignedIds.includes(rId) ||
-              tags.includes(`assignedRecruiter:${rId}`) ||
-              candApps.some((a) => a.recruiterId === rId)
-          ) ||
-          (Boolean(targetNameLower) &&
-            (String(candSourcing?.fullName || '').toLowerCase().includes(targetNameLower) ||
-              String(candOwner?.fullName || '').toLowerCase().includes(targetNameLower) ||
-              String(candCreator?.fullName || '').toLowerCase().includes(targetNameLower) ||
-              candApps.some((a) => {
-                const ar = a.recruiterId ? userMap.get(String(a.recruiterId)) : null;
-                return String(ar?.fullName || '').toLowerCase().includes(targetNameLower);
-              })));
+        const matched = targetRecIds.some(
+          (rId) =>
+            c.ownerRecruiterId === rId ||
+            c.sourcingRecruiterId === rId ||
+            c.createdById === rId ||
+            assignedIds.includes(rId) ||
+            tags.includes(`assignedRecruiter:${rId}`) ||
+            candApps.some((a) => a.recruiterId === rId)
+        );
         if (!matched) return false;
       }
     }

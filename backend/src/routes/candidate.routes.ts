@@ -91,7 +91,10 @@ router.get('/revision', authenticateJwt,
 router.post(
   '/check-duplicate',
   authenticateJwt,
+  requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
+  requireRecruiterPermission('candidates'),
   checkDuplicateCandidate
 );
 
@@ -99,6 +102,7 @@ router.post(
   '/recruiter-submit',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   uploadResume.single('resume'),
@@ -119,6 +123,7 @@ router.get(
   '/walk-ins',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('walkins'),
   requireRecruiterPermission('candidates'),
   getCandidates
@@ -129,6 +134,7 @@ router.get(
   '/sub-admin/list',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN'),
+  requireCurrentDirectoryAccount,
   getSubAdminsList
 );
 
@@ -136,6 +142,7 @@ router.get(
   '/sub-admin/selected-candidates',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'),
+  requireCurrentDirectoryAccount,
   requirePermission('reports'),
   getSubAdminSelectedCandidates
 );
@@ -144,6 +151,7 @@ router.get(
   '/sub-admin/export',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN'),
+  requireCurrentDirectoryAccount,
   blockSubAdminExport,
   exportSubAdminSelectedCandidates
 );
@@ -152,6 +160,7 @@ router.post(
   '/',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   createCandidate
@@ -161,6 +170,7 @@ router.get(
   '/:id/activities',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getCandidateActivities
@@ -170,6 +180,7 @@ router.post(
   '/:id/activities',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   addCandidateActivity
@@ -182,6 +193,7 @@ router.get(
   '/archived/count',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getArchivedCandidatesCount
@@ -192,6 +204,7 @@ router.post(
   '/bulk-archive',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requireRecruiterPermission('candidates'),
   bulkArchiveCandidates
 );
@@ -201,6 +214,7 @@ router.post(
   '/:id/archive',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requireRecruiterPermission('candidates'),
   archiveCandidate
 );
@@ -210,6 +224,7 @@ router.post(
   '/:id/restore',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requireRecruiterPermission('candidates'),
   restoreCandidate
 );
@@ -219,6 +234,7 @@ router.post(
   '/bulk-assign-job',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   bulkAssignJobToCandidates
 );
 
@@ -227,6 +243,7 @@ router.post(
   '/:id/assign-job',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   assignJobToCandidate
 );
 
@@ -234,6 +251,7 @@ router.patch(
   '/:id/assign-recruiter',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER'),
+  requireCurrentDirectoryAccount,
   assignCandidate
 );
 
@@ -241,6 +259,9 @@ router.get(
   '/changes',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
+  requirePermission('candidates'),
+  requireRecruiterPermission('candidates'),
   getCandidateChanges
 );
 
@@ -248,6 +269,7 @@ router.get(
   '/:id',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getCandidateById
@@ -257,6 +279,7 @@ router.put(
   '/:id',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   updateCandidate
@@ -266,6 +289,7 @@ router.patch(
   '/:id',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   updateCandidate
@@ -277,6 +301,7 @@ router.post(
   '/status/bulk',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   bulkUpdateCandidateStatus
@@ -286,6 +311,7 @@ router.patch(
   '/:id/status',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   updateCandidateStatus
@@ -295,6 +321,7 @@ router.put(
   '/:id/status',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   updateCandidateStatus
@@ -304,6 +331,7 @@ router.get(
   '/:id/timeline',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getCandidateTimeline
@@ -313,6 +341,7 @@ router.get(
   '/:id/history',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getCandidateTimeline
@@ -322,6 +351,7 @@ router.delete(
   '/:id',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'),
+  requireCurrentDirectoryAccount,
   deleteCandidate
 );
 
@@ -331,6 +361,7 @@ router.post(
   '/:id/resend-walk-in-email',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   resendWalkInEmail
 );
 
@@ -338,6 +369,7 @@ router.post(
   '/:id/send-walk-in-invitation',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   sendWalkInInvitation
 );
 
@@ -345,6 +377,7 @@ router.post(
   '/:id/approve-walk-in-reschedule',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   approveWalkInReschedule
 );
 
@@ -354,6 +387,7 @@ router.get(
   '/template/download',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN'),
+  requireCurrentDirectoryAccount,
   blockSubAdminExport,
   downloadCandidateImportTemplate
 );
@@ -363,6 +397,7 @@ router.post(
   '/bulk-import-validate',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN'),
+  requireCurrentDirectoryAccount,
   blockSubAdminExport,
   uploadSpreadsheet.single('file'),
   (req, res, next) => {
@@ -377,6 +412,7 @@ router.post(
   '/bulk-import',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN'),
+  requireCurrentDirectoryAccount,
   blockSubAdminExport,
   uploadSpreadsheet.single('file'),
   bulkImportCandidates
