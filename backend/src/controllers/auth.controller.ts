@@ -622,6 +622,7 @@ export const getMe = async (req: Request, res: Response, next: NextFunction): Pr
             email: rawUser.email,
             fullName: rawUser.fullName,
             role: rawUser.role,
+            isActive: rawUser.isActive,
             phone: rawUser.phone,
             avatarUrl: rawUser.avatarUrl,
             recruiterId: rawUser.recruiterId,
@@ -640,6 +641,7 @@ export const getMe = async (req: Request, res: Response, next: NextFunction): Pr
           email: true,
           fullName: true,
           role: true,
+          isActive: true,
           phone: true,
           avatarUrl: true,
           recruiterId: true,
@@ -657,6 +659,11 @@ export const getMe = async (req: Request, res: Response, next: NextFunction): Pr
       return;
     }
 
+    res.set('Cache-Control', 'private, no-store');
+    if (!user.isActive || user.role !== req.user?.role) {
+      res.status(403).json({ success: false, message: 'Session access changed. Sign in again.' });
+      return;
+    }
     res.json({ success: true, data: { user } });
   } catch (err) {
     next(err);
