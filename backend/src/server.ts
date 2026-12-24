@@ -228,6 +228,14 @@ app.get(['/health/firebase', '/api/health/firebase'], async (_req, res) => {
 app.use('/api/docs', swaggerRouter);
 
 // Register API Routes for both /api/v1 and /api (Recruitment OS architecture)
+// Authenticated ATS responses must not be stored by browser/CDN/shared HTTP caches.
+app.use('/api', (req, res, next) => {
+  if (req.headers.authorization || req.headers.cookie || /^(?:\/v1)?\/(?:candidates|recruiters|recruiter|admin|applications|clients|dashboard|auth|user|users|interviews|notifications)(?:\/|$)/.test(req.path)) {
+    res.set('Cache-Control', 'private, no-store');
+    res.vary('Authorization');
+  }
+  next();
+});
 app.use(signalWrites);
 const registerApiRoutes = (prefix: string) => {
   app.use(`${prefix}/auth`, authRoutes);

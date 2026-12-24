@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, RequestHandler } from 'express';
 import {
   getCandidates,
   createCandidate,
@@ -41,6 +41,9 @@ import {
 } from '../controllers/sub-admin-selection.controller';
 
 import { prisma } from '../prisma/client';
+import { getDirectoryRevision } from '../utils/live';
+import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
+import { findFirestoreUserById } from '../repositories/firestoreAuthRepository';
 import { readDriveResume } from '../services/storage.service';
 
 const router = Router();
@@ -64,6 +67,26 @@ router.get('/:id/resume', authenticateJwt, requireRoles('SUPER_ADMIN', 'ADMIN'),
   } catch (error) { next(error); }
 });
 
+const requireCurrentDirectoryAccount: RequestHandler = async (req, res, next) => {
+  try {
+    const user = shouldReadFromFirestore('auth') ? await findFirestoreUserById(req.user!.userId) :
+      await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { isActive: true, role: true } });
+    res.set('Cache-Control', 'private, no-store');
+    if (!user?.isActive || user.role !== req.user!.role) {
+      res.status(403).json({ success: false, message: 'Session access changed. Sign in again.' }); return;
+    }
+    next();
+  } catch (error) { next(error); }
+};
+
+// Cheap authorization-checked change token for in-memory directory snapshots.
+router.get('/revision', authenticateJwt,
+  requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount, requirePermission('candidates'), requireRecruiterPermission('candidates'), async (_req, res, next) => {
+    try { res.json({ success: true, data: { revision: await getDirectoryRevision() } }); }
+    catch (error) { next(error); }
+  });
+
 // Duplicate Candidate Check API
 router.post(
   '/check-duplicate',
@@ -86,6 +109,7 @@ router.get(
   '/',
   authenticateJwt,
   requireRoles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'TEAM_LEADER', 'RECRUITER', 'FREELANCE_RECRUITER'),
+  requireCurrentDirectoryAccount,
   requirePermission('candidates'),
   requireRecruiterPermission('candidates'),
   getCandidates
