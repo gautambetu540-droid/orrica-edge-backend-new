@@ -8,6 +8,56 @@ export function escapeEmailText(value: string) {
   return value.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+// Old templates can contain their own signature in a paragraph, separate
+// paragraphs or a table cell. Match branded sign-offs only, never arbitrary
+// text after "Regards" (it may contain instructions or a personal signature).
+const teamName = /^(?:(?:the|team) )?orrica edge(?: llp)?(?: (?:talent solutions|talent & advisory|administration|recruitment|enterprise talent desk))?(?: team)?[.,]?$/i;
+const signOff = /^(?:(?:warm|best|kind) )?regards\s*[,!]?$/i;
+const inlineSignOff = /^(?:(?:warm|best|kind) )?regards[,!]\s*(.+)$/i;
+const site = /^(?:https?:\/\/)?(?:www\.)?orricaedge\.com\/?$/i;
+const helpLine = /^need help\? info@orricaedge\.com\s*·\s*privacy policy$/i;
+
+export function withoutLegacySignature(source: string): string {
+  if (!/regards/i.test(source)) return source;
+  const parts = source.split(/(<[^>]+>|\r?\n)/g);
+  const lines: { text: string; indices: number[] }[] = [];
+  let line = { text: '', indices: [] as number[] };
+  const flush = () => {
+    line.text = line.text.replace(/&nbsp;|&#160;|&#xa0;/gi, ' ').replace(/&amp;/gi, '&')
+      .replace(/&middot;|&#183;/gi, '·').replace(/\s+/g, ' ').trim();
+    if (line.text) lines.push(line);
+    line = { text: '', indices: [] };
+  };
+  parts.forEach((part, index) => {
+    if (/^(?:\r?\n|<\/?(?:br|p|div|td|tr|footer|section|hr)\b)/i.test(part)) flush();
+    else if (part && !part.startsWith('<')) {
+      line.text += part;
+      line.indices.push(index);
+    }
+  });
+  flush();
+  let removed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const current = lines[i].text;
+    let end = i;
+    if (signOff.test(current) && teamName.test(lines[i + 1]?.text || '')) end++;
+    else if (!teamName.test(current.match(inlineSignOff)?.[1] || '')) continue;
+    removed = true;
+    if (site.test(lines[end + 1]?.text || '')) end++;
+    if (helpLine.test(lines[end + 1]?.text || '')) end++;
+    const start = lines[i].indices[0];
+    const last = lines[end].indices.at(-1)!;
+    for (let j = start; j <= last; j++) {
+      if (!parts[j].startsWith('<') || /^<br\b/i.test(parts[j])) parts[j] = '';
+    }
+    i = end;
+  }
+  if (!removed) return source;
+  // Remove the emptied inline wrappers first, then their enclosing paragraphs.
+  return parts.join('')
+    .replace(/<(a|span|strong|b|em|font)\b[^>]*>\s*<\/\1>/gi, '')
+    .replace(/<(p|div)\b[^>]*>\s*<\/\1>/gi, '');
+}
 
 const panel = 'background:#fff7f8;border:1px solid #efd4d9;border-radius:6px;padding:13px;margin:18px 0';
 const typography: Record<string, string> = {

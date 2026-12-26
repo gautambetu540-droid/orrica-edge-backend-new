@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { config } from '../config';
-import { escapeEmailText, wrapWithSkyBlueLayout } from './emailLayout.service';
+import { escapeEmailText, withoutLegacySignature, wrapWithSkyBlueLayout } from './emailLayout.service';
 import { shouldReadFromFirestore } from '../repositories/dataStoreConfig';
 import { findByUniqueField, updateFirestoreModelDoc } from '../repositories/firestoreCoreRepository';
 
@@ -416,7 +416,7 @@ export function renderEmailHtml(source: string, variables: Record<string, string
   }
   const safe = Object.fromEntries(Object.entries(variables).map(([key, value]) =>
     [key, escapeEmailText(String(value ?? ''))]));
-  return wrapHtmlEmail(interpolateVariables(source, safe), subject);
+  return wrapHtmlEmail(interpolateVariables(withoutLegacySignature(source), safe), subject);
 }
 
 export interface CompiledEmail {
