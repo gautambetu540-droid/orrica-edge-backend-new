@@ -5,7 +5,7 @@ import {
   DEFAULT_TEMPLATES,
   compileEmailTemplate,
   interpolateVariables,
-  wrapHtmlEmail,
+  renderEmailHtml,
 } from '../services/templateEngine.service';
 import { dispatchEmail } from '../services/email.service';
 import { cache } from '../utils/cache';
@@ -255,12 +255,21 @@ export const previewEmailTemplate = async (req: Request, res: Response, next: Ne
       client_name: 'Mr. Kapoor',
       dashboard_url: 'https://orricaedge.com',
       support_email: config.email.supportEmail || 'info@orricaedge.com',
+      recruiter_id: 'REC-0001', recruiter_email: 'recruiter@example.com',
+      setup_url: '#setup', login_url: '#login', reset_url: '#reset',
+      setup_hours: String(config.recruiter.passwordSetupExpiryHours || 24),
+      otp_code: '123456', expiry_minutes: '10', user_name: 'Rahul',
+      assessment_title: 'English assessment', assessment_url: '#assessment',
+      time_limit: '20', expiry_date: 'Friday', employee_name: 'Rahul Sharma',
+      employee_email: 'rahul@example.com', role: 'Team Lead', temporary_password: 'Example only',
+      walk_in_date: 'Monday', reporting_time: '10 AM', venue_name: 'Interview Centre',
+      venue_address: 'Sector 62, Noida', google_maps_link: '#map', confirm_url: '#confirm',
+      reschedule_url: '#reschedule', not_interested_url: '#decline', confirmation_url: '#invite',
       ...(sampleVariables || {}),
     };
 
     const previewSubject = interpolateVariables(subject || '', dummyVars);
-    const content = interpolateVariables(htmlBody || '', dummyVars);
-    const previewHtml = wrapHtmlEmail(content);
+    const previewHtml = renderEmailHtml(htmlBody || '', dummyVars, previewSubject);
 
     sendSuccess(res, {
       subject: previewSubject,

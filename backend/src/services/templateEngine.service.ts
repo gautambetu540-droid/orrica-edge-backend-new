@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { prisma } from '../prisma/client';
 import { cache } from '../utils/cache';
 import { config } from '../config';
@@ -22,15 +23,17 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
     category: 'Candidate',
     subject: 'Walk-in interview{{#if job_title}} for {{job_title}}{{/if}}{{#if company_name}} at {{company_name}}{{/if}} | Orrica Edge',
     htmlBody: `
-      <p style="font-size:21px;font-weight:bold;margin:0 0 14px">Hi {{candidate_name}},</p>
+      <h1>Walk-in interview invitation</h1>
+      <p>Hi {{candidate_name}},</p>
       <p>You’re invited to a walk-in interview{{#if job_title}} for <strong>{{job_title}}</strong>{{/if}}.</p>
       <p><strong>Company:</strong> {{company_name}}</p>
-      <p style="margin:20px 0 6px"><strong>Interview details</strong></p>
+      <div class="details"><h3>Interview details</h3>
       {{#if walk_in_date}}<div>Date &nbsp; <strong>{{walk_in_date}}</strong></div>{{/if}}
       {{#if reporting_time}}<div>Reporting time &nbsp; <strong>{{reporting_time}}</strong></div>{{/if}}
       {{#if venue_name}}<div style="margin-top:10px"><strong>{{venue_name}}</strong></div>{{/if}}
       {{#if venue_address}}<div>{{venue_address}}</div>{{/if}}
       {{#if google_maps_link}}<a href="{{google_maps_link}}" style="display:inline-block;padding:8px 0">Get directions</a>{{/if}}
+      </div>
       {{#if instructions}}<p style="white-space:pre-line"><strong>Before you arrive</strong><br>{{instructions}}</p>{{/if}}
       <p>Please let us know whether you can attend.</p>
       {{#if confirm_url}}<div><a href="{{confirm_url}}" style="display:inline-block;padding:12px 20px;background:#164eb1;border-radius:8px;color:white;text-decoration:none;font-weight:bold">Confirm attendance</a></div>{{/if}}
@@ -142,30 +145,25 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
     name: 'Recruiter Account Welcome & Password Setup',
     category: 'Recruiter',
     subject: 'Welcome to Orrica Edge — Activate Your Recruiter Account ({{recruiter_id}})',
-    htmlBody:
-      '<h2 style="font-size:18px;margin:0 0 16px;color:#0C4A6E;font-weight:700;">Welcome to Orrica Edge</h2>' +
-      '<p style="font-size:13.5px;line-height:1.6;margin:0 0 12px;color:#1E293B;">Dear <strong>{{recruiter_name}}</strong>,</p>' +
-      '<p style="font-size:13.5px;line-height:1.6;margin:0 0 16px;color:#1E293B;">Your recruiter partner account has been approved and activated on the Orrica Edge Recruitment Platform.</p>' +
-      '<div style="background-color:#F8FAFC;border:1px solid #E0F2FE;border-radius:8px;padding:18px;margin:20px 0;">' +
-      '<h3 style="margin:0 0 12px;color:#0C4A6E;font-size:14.5px;font-weight:700;">Account Details</h3>' +
-      '<table style="width:100%;border-collapse:collapse;">' +
-      '<tr><td style="padding:6px 0;color:#64748B;width:150px;font-size:13.5px;"><strong>Recruiter ID:</strong></td><td style="padding:6px 0;font-family:monospace;font-size:13.5px;color:#0C4A6E;font-weight:600;">{{recruiter_id}}</td></tr>' +
-      '<tr><td style="padding:6px 0;color:#64748B;font-size:13.5px;"><strong>Registered Email:</strong></td><td style="padding:6px 0;font-size:13.5px;color:#1E293B;font-weight:600;">{{recruiter_email}}</td></tr>' +
-      '</table>' +
-      '</div>' +
-      '<p style="margin:20px 0 12px;font-size:13.5px;color:#1E293B;">To access your workspace, please set your secure account password using the link below:</p>' +
-      '<p style="margin:24px 0;text-align:center;">' +
-      '<a href="{{setup_url}}" style="background-color:#0284C7;color:#FFFFFF;padding:12px 28px;text-decoration:none;border-radius:8px;font-weight:700;display:inline-block;font-size:14px;line-height:1.2;">Set Password &amp; Activate Account</a>' +
-      '</p>' +
-      '<div style="background-color:#F0F9FF;border:1px solid #BAE6FD;border-left:4px solid #0EA5E9;padding:14px 16px;margin:20px 0;border-radius:6px;">' +
-      '<p style="margin:0;font-size:12.5px;color:#0C4A6E;line-height:1.5;">' +
-      '<strong>Security Notice:</strong> For your protection, passwords are never transmitted via email. This secure activation link expires in 24 hours.' +
-      '</p>' +
-      '</div>' +
-      '<p style="font-size:12.5px;color:#64748B;line-height:1.6;margin-top:18px;">' +
-      'Direct Setup Link: <a href="{{setup_url}}" style="color:#0284C7;word-break:break-all;">{{setup_url}}</a><br>' +
-      'After setting your password, you can sign in directly at: <a href="{{login_url}}" style="color:#0284C7;text-decoration:none;font-weight:600;">{{login_url}}</a>' +
-      '</p>',
+    htmlBody: `
+      <h1>Your Orrica Edge recruiter account is ready</h1>
+      <p>Hi {{recruiter_name}},</p>
+      <p>We’ve approved your recruiter account for <strong>{{recruiter_email}}</strong>. Set your password within <strong>{{setup_hours}} hours</strong> to start reviewing open roles and submitting candidates.</p>
+      <div class="details">
+        <h3>Recruiter account details</h3>
+        <table role="presentation">
+          <tr><td class="label">Recruiter ID</td><td>{{recruiter_id}}</td></tr>
+          <tr><td class="label">Registered email</td><td>{{recruiter_email}}</td></tr>
+          <tr><td class="label">Account status</td><td>Approved</td></tr>
+          <tr><td class="label">Workspace</td><td>Orrica Edge Recruiter Portal</td></tr>
+        </table>
+        <p>Your setup link is private. Please don’t forward this email.</p>
+      </div>
+      <p><strong>Get started</strong></p>
+      <p>1. <a href="{{setup_url}}">Set your password</a> using your secure link.</p>
+      <p>2. <a href="{{login_url}}">Sign in to the recruiter portal</a> with your registered email.</p>
+      <p>3. Review the open roles and submit a candidate with their consent.</p>
+      <p>If you didn’t request this account or your link has expired, contact <a href="mailto:{{support_email}}">{{support_email}}</a>.</p>`,
     plainText:
       'Welcome {{recruiter_name}}!\n\n' +
       'Your recruiter account on the Orrica Edge platform has been activated.\n\n' +
@@ -173,11 +171,11 @@ export const DEFAULT_TEMPLATES: Record<string, DefaultTemplateDefinition> = {
       '- Recruiter ID: {{recruiter_id}}\n' +
       '- Email: {{recruiter_email}}\n\n' +
       'For security reasons, passwords are never transmitted via email.\n' +
-      'Click the secure link below to set your password and activate your account (valid for 24 hours):\n' +
+      'Click the secure link below to set your password and activate your account (valid for {{setup_hours}} hours):\n' +
       '{{setup_url}}\n\n' +
       'Login page: {{login_url}}\n\n' +
       'Regards,\nOrrica Edge Talent Solutions',
-    variables: ['recruiter_id', 'recruiter_name', 'recruiter_email', 'setup_url', 'login_url', 'support_email'],
+    variables: ['recruiter_id', 'recruiter_name', 'recruiter_email', 'setup_url', 'login_url', 'support_email', 'setup_hours'],
   },
 
   RECRUITER_APPROVED: {
@@ -404,6 +402,23 @@ export const interpolateVariables = (
   return stripRawTemplateSyntax(rendered);
 };
 
+// Upgrade only unchanged copies of the two former recruiter defaults (API and editor).
+// Never overwrite a saved admin customization or write to the database during rendering.
+const legacyRecruiterBodies = new Set([
+  'c126522fb364d66cb64419660754f03240527c148f6322806be77d9f51e64f3c',
+  '66ec4afb1029f67ce7b3ef59eb0d40c0609d218c256e77b5503019db1b8f5837',
+]);
+
+export function renderEmailHtml(source: string, variables: Record<string, string>, subject: string): string {
+  if (source.includes('{{recruiter_id}}') &&
+      legacyRecruiterBodies.has(createHash('sha256').update(source.trim()).digest('hex'))) {
+    source = DEFAULT_TEMPLATES.RECRUITER_WELCOME.htmlBody;
+  }
+  const safe = Object.fromEntries(Object.entries(variables).map(([key, value]) =>
+    [key, escapeEmailText(String(value ?? ''))]));
+  return wrapHtmlEmail(interpolateVariables(source, safe), subject);
+}
+
 export interface CompiledEmail {
   subject: string;
   html: string;
@@ -446,6 +461,7 @@ export const compileEmailTemplate = async (
     confirmation_link: variables.confirmation_url || variables.confirmation_link || '',
     confirmation_url: variables.confirmation_url || variables.confirmation_link || '',
     ...variables,
+    setup_hours: String(config.recruiter.passwordSetupExpiryHours || 24),
     company_name: companyName,
     client_name: companyName,
     recruiter_name: safeRecruiterName,
@@ -532,19 +548,8 @@ export const compileEmailTemplate = async (
     throw new Error('Walk-in email requires a company name. Check Locations Master.');
   }
   const interpolatedSubject = interpolateVariables(template.subject, enrichedVars);
-  const interpolatedHtmlContent = interpolateVariables(template.htmlBody,
-    templateKey.startsWith('WALK_IN_')
-      ? Object.fromEntries(Object.entries(enrichedVars).map(([key, val]) => [key, escapeEmailText(String(val ?? ''))]))
-      : enrichedVars);
+  const fullHtml = renderEmailHtml(template.htmlBody, enrichedVars, interpolatedSubject);
   const interpolatedPlainText = interpolateVariables(template.plainText || '', enrichedVars);
-
-
-  const fullHtml = interpolatedHtmlContent.includes('<!DOCTYPE') || interpolatedHtmlContent.includes('<html')
-    ? interpolatedHtmlContent
-    : wrapWithSkyBlueLayout({
-        contentHtml: interpolatedHtmlContent,
-        preheader: interpolatedSubject,
-      });
 
   return {
     subject: interpolatedSubject,

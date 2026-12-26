@@ -1,3 +1,4 @@
+import { wrapWithSkyBlueLayout } from './emailLayout.service';
 import { Resend } from 'resend';
 import { config } from '../config';
 
@@ -99,38 +100,14 @@ export const sendContactInquiryEmails = async (
 
   const teamSubject = `[Orrica Edge] New Inquiry - ${safeCategory} - ${safeFullName}`;
 
-  const teamHtml = `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #F0F9FF; margin: 0; padding: 24px; color: #1E293B; }
-    .card { max-width: 620px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E0F2FE; box-shadow: 0 4px 16px rgba(12,74,110,0.06); }
-    .header { background: linear-gradient(135deg, #0284C7 0%, #0EA5E9 100%); padding: 28px 32px; color: #ffffff; }
-    .header h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
-    .header p { margin: 6px 0 0; font-size: 13px; opacity: 0.95; color: #E0F2FE; }
-    .body { padding: 32px; }
-    .table { width: 100%; border-collapse: collapse; margin-bottom: 24px; font-size: 14px; }
-    .table td { padding: 12px 14px; border-bottom: 1px solid #F0F9FF; vertical-align: top; }
-    .label { font-weight: 600; color: #64748B; width: 34%; }
-    .val { color: #1E293B; font-weight: 500; word-break: break-word; }
-    .source-tag { display: inline-block; padding: 4px 10px; background: #F0F9FF; color: #0284C7; font-weight: 700; border-radius: 6px; font-size: 12px; border: 1px solid #BAE6FD; }
-    .message-box { background: #F8FAFC; border: 1px solid #E0F2FE; border-radius: 12px; padding: 16px; margin-top: 8px; white-space: pre-wrap; font-size: 14px; line-height: 1.6; color: #1E293B; }
-    .footer { padding: 18px 32px; background: #F0F9FF; border-top: 1px solid #E0F2FE; font-size: 12px; color: #64748B; text-align: center; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
+  const teamHtml = wrapWithSkyBlueLayout({ preheader: teamSubject, contentHtml: `
       <h1>New Website Inquiry</h1>
       <p>Submitted on ${escapeHtml(timestamp)}</p>
-    </div>
-    <div class="body">
-      <table class="table">
+    
+      <div class="details"><h3>Submission details</h3><table class="table">
         <tr>
           <td class="label">Inquiry Category</td>
-          <td class="val"><strong style="color: #2563eb;">${escapeHtml(data.category)}</strong></td>
+          <td class="val"><strong>${escapeHtml(data.category)}</strong></td>
         </tr>
         <tr>
           <td class="label">Full Name</td>
@@ -138,30 +115,23 @@ export const sendContactInquiryEmails = async (
         </tr>
         <tr>
           <td class="label">Email Address</td>
-          <td class="val"><a href="mailto:${escapeHtml(data.email)}" style="color: #2563eb; text-decoration: none;">${escapeHtml(data.email)}</a></td>
+          <td class="val"><a href="mailto:${escapeHtml(data.email)}">${escapeHtml(data.email)}</a></td>
         </tr>
         <tr>
           <td class="label">Phone Number</td>
-          <td class="val"><a href="tel:${escapeHtml(data.phone)}" style="color: #2563eb; text-decoration: none;">${escapeHtml(data.phone)}</a></td>
+          <td class="val"><a href="tel:${escapeHtml(data.phone)}">${escapeHtml(data.phone)}</a></td>
         </tr>
         ${data.subject ? `<tr><td class="label">Subject</td><td class="val">${escapeHtml(data.subject)}</td></tr>` : ''}
         <tr>
           <td class="label">Lead Source</td>
           <td class="val"><span class="source-tag">${escapeHtml(data.source || 'direct')}</span></td>
         </tr>
-        ${data.sourcePageUrl ? `<tr><td class="label">Source Page</td><td class="val"><a href="${escapeHtml(data.sourcePageUrl)}" style="color: #64748b; font-size: 12px;">${escapeHtml(data.sourcePageUrl)}</a></td></tr>` : ''}
-      </table>
+        ${data.sourcePageUrl ? `<tr><td class="label">Source Page</td><td class="val"><a href="${escapeHtml(data.sourcePageUrl)}">${escapeHtml(data.sourcePageUrl)}</a></td></tr>` : ''}
+      </table></div>
 
-      <div style="font-weight: 600; font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;">Message Content</div>
+      <p><strong>Message Content</strong></p>
       <div class="message-box">${escapeHtml(data.message)}</div>
-    </div>
-    <div class="footer">
-      Orrica Edge LLP &bull; Automated Inquiry Notification System
-    </div>
-  </div>
-</body>
-</html>
-`;
+  ` });
 
   const teamText = `
 [ORRICA EDGE] NEW WEBSITE INQUIRY
@@ -221,28 +191,9 @@ const sendVisitorContactAutoReply = async (
   if (!resend) return;
 
   const autoReplySubject = `Thank you for contacting Orrica Edge [Ref: Inquiry]`;
-  const autoReplyHtml = `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #F0F9FF; margin: 0; padding: 24px; color: #1E293B; }
-    .card { max-width: 580px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E0F2FE; box-shadow: 0 4px 16px rgba(12,74,110,0.06); }
-    .header { background: linear-gradient(135deg, #0284C7 0%, #0EA5E9 100%); padding: 24px 28px; color: #ffffff; }
-    .header h2 { margin: 0; font-size: 19px; }
-    .body { padding: 28px; line-height: 1.6; font-size: 14px; color: #1E293B; }
-    .summary-box { background: #F8FAFC; border: 1px solid #E0F2FE; border-radius: 10px; padding: 14px 18px; margin: 18px 0; font-size: 13px; }
-    .notice { background: #F0F9FF; border: 1px solid #BAE6FD; border-left: 4px solid #0EA5E9; padding: 12px 16px; margin: 18px 0; font-size: 13px; color: #0C4A6E; border-radius: 6px; }
-    .footer { padding: 16px 28px; background: #F0F9FF; border-top: 1px solid #E0F2FE; font-size: 12px; color: #64748B; text-align: center; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
+  const autoReplyHtml = wrapWithSkyBlueLayout({ preheader: autoReplySubject, contentHtml: `
       <h2>Orrica Edge &bull; Inquiry Received</h2>
-    </div>
-    <div class="body">
+    
       <p>Hello <strong>${escapeHtml(safeFullName)}</strong>,</p>
       <p>Thank you for reaching out to Orrica Edge. We have successfully received your inquiry regarding <strong>${escapeHtml(data.category)}</strong>.</p>
       <p>Our team will review your message and connect with you <strong>${escapeHtml(RESPONSE_TIME_TEXT)}</strong>.</p>
@@ -257,16 +208,7 @@ const sendVisitorContactAutoReply = async (
       <div class="notice">
         <strong>Important Notice:</strong> Orrica Edge never charges candidates any application, registration, or placement fees. All recruitment services for job seekers are 100% free.
       </div>
-
-      <p>Warm regards,<br/><strong>Orrica Edge Talent &amp; Advisory Team</strong><br/><a href="https://www.orricaedge.com" style="color: #0284C7; text-decoration: none;">www.orricaedge.com</a></p>
-    </div>
-    <div class="footer">
-      &copy; 2026 Orrica Edge LLP. All rights reserved.
-    </div>
-  </div>
-</body>
-</html>
-`;
+  ` });
 
   await resend.emails.send({
     from: MAIL_FROM,
@@ -291,38 +233,14 @@ export const sendEmployerRequirementEmails = async (
 
   const teamSubject = `[Orrica Edge] New Hiring Requirement - ${safeCompanyName} - ${safeJobTitle}`;
 
-  const teamHtml = `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #F0F9FF; margin: 0; padding: 24px; color: #1E293B; }
-    .card { max-width: 620px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E0F2FE; box-shadow: 0 4px 16px rgba(12,74,110,0.06); }
-    .header { background: linear-gradient(135deg, #0284C7 0%, #0EA5E9 100%); padding: 28px 32px; color: #ffffff; }
-    .header h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
-    .header p { margin: 6px 0 0; font-size: 13px; opacity: 0.95; color: #E0F2FE; }
-    .body { padding: 32px; }
-    .table { width: 100%; border-collapse: collapse; margin-bottom: 24px; font-size: 14px; }
-    .table td { padding: 12px 14px; border-bottom: 1px solid #F0F9FF; vertical-align: top; }
-    .label { font-weight: 600; color: #64748B; width: 34%; }
-    .val { color: #1E293B; font-weight: 500; word-break: break-word; }
-    .source-tag { display: inline-block; padding: 4px 10px; background: #F0F9FF; color: #0284C7; font-weight: 700; border-radius: 6px; font-size: 12px; border: 1px solid #BAE6FD; }
-    .message-box { background: #F8FAFC; border: 1px solid #E0F2FE; border-radius: 12px; padding: 16px; margin-top: 8px; white-space: pre-wrap; font-size: 14px; line-height: 1.6; color: #1E293B; }
-    .footer { padding: 18px 32px; background: #F0F9FF; border-top: 1px solid #E0F2FE; font-size: 12px; color: #64748B; text-align: center; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
+  const teamHtml = wrapWithSkyBlueLayout({ preheader: teamSubject, contentHtml: `
       <h1>New Hiring Mandate Requirement</h1>
       <p>Submitted on ${escapeHtml(timestamp)}</p>
-    </div>
-    <div class="body">
-      <table class="table">
+    
+      <div class="details"><h3>Submission details</h3><table class="table">
         <tr>
           <td class="label">Company Name</td>
-          <td class="val"><strong style="color: #2563eb; font-size: 15px;">${escapeHtml(data.companyName)}</strong></td>
+          <td class="val"><strong>${escapeHtml(data.companyName)}</strong></td>
         </tr>
         <tr>
           <td class="label">Job Title / Role</td>
@@ -330,7 +248,7 @@ export const sendEmployerRequirementEmails = async (
         </tr>
         <tr>
           <td class="label">Target Openings</td>
-          <td class="val"><strong style="color: #0f172a;">${escapeHtml(data.openings)} positions</strong></td>
+          <td class="val"><strong>${escapeHtml(data.openings)} positions</strong></td>
         </tr>
         <tr>
           <td class="label">Contact Person</td>
@@ -338,11 +256,11 @@ export const sendEmployerRequirementEmails = async (
         </tr>
         <tr>
           <td class="label">Work Email</td>
-          <td class="val"><a href="mailto:${escapeHtml(data.workEmail)}" style="color: #2563eb; text-decoration: none;">${escapeHtml(data.workEmail)}</a></td>
+          <td class="val"><a href="mailto:${escapeHtml(data.workEmail)}">${escapeHtml(data.workEmail)}</a></td>
         </tr>
         <tr>
           <td class="label">Phone Number</td>
-          <td class="val"><a href="tel:${escapeHtml(data.phone)}" style="color: #2563eb; text-decoration: none;">${escapeHtml(data.phone)}</a></td>
+          <td class="val"><a href="tel:${escapeHtml(data.phone)}">${escapeHtml(data.phone)}</a></td>
         </tr>
         ${data.location ? `<tr><td class="label">Location</td><td class="val">${escapeHtml(data.location)}</td></tr>` : ''}
         ${data.workMode ? `<tr><td class="label">Work Mode</td><td class="val">${escapeHtml(data.workMode)}</td></tr>` : ''}
@@ -352,21 +270,14 @@ export const sendEmployerRequirementEmails = async (
           <td class="label">Lead Source</td>
           <td class="val"><span class="source-tag">${escapeHtml(data.source || 'direct')}</span></td>
         </tr>
-        ${data.sourcePageUrl ? `<tr><td class="label">Source Page</td><td class="val"><a href="${escapeHtml(data.sourcePageUrl)}" style="color: #64748b; font-size: 12px;">${escapeHtml(data.sourcePageUrl)}</a></td></tr>` : ''}
-      </table>
+        ${data.sourcePageUrl ? `<tr><td class="label">Source Page</td><td class="val"><a href="${escapeHtml(data.sourcePageUrl)}">${escapeHtml(data.sourcePageUrl)}</a></td></tr>` : ''}
+      </table></div>
 
       ${data.additionalDetails ? `
-        <div style="font-weight: 600; font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;">Additional Mandate Details</div>
+        <p><strong>Additional Mandate Details</strong></p>
         <div class="message-box">${escapeHtml(data.additionalDetails)}</div>
       ` : ''}
-    </div>
-    <div class="footer">
-      Orrica Edge LLP &bull; Enterprise Talent Acquisition Mandate Notification
-    </div>
-  </div>
-</body>
-</html>
-`;
+  ` });
 
   const teamText = `
 [ORRICA EDGE] NEW HIRING MANDATE REQUIREMENT
@@ -432,28 +343,9 @@ const sendVisitorEmployerAutoReply = async (
   if (!resend) return;
 
   const autoReplySubject = `Hiring Requirement Received - Orrica Edge Enterprise Talent Desk`;
-  const autoReplyHtml = `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #F0F9FF; margin: 0; padding: 24px; color: #1E293B; }
-    .card { max-width: 580px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E0F2FE; box-shadow: 0 4px 16px rgba(12,74,110,0.06); }
-    .header { background: linear-gradient(135deg, #0284C7 0%, #0EA5E9 100%); padding: 24px 28px; color: #ffffff; }
-    .header h2 { margin: 0; font-size: 19px; }
-    .body { padding: 28px; line-height: 1.6; font-size: 14px; color: #1E293B; }
-    .summary-box { background: #F8FAFC; border: 1px solid #E0F2FE; border-radius: 10px; padding: 14px 18px; margin: 18px 0; font-size: 13px; }
-    .notice { background: #F0F9FF; border: 1px solid #BAE6FD; border-left: 4px solid #0EA5E9; padding: 12px 16px; margin: 18px 0; font-size: 13px; color: #0C4A6E; border-radius: 6px; }
-    .footer { padding: 16px 28px; background: #F0F9FF; border-top: 1px solid #E0F2FE; font-size: 12px; color: #64748B; text-align: center; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
+  const autoReplyHtml = wrapWithSkyBlueLayout({ preheader: autoReplySubject, contentHtml: `
       <h2>Orrica Edge &bull; Mandate Received</h2>
-    </div>
-    <div class="body">
+    
       <p>Dear <strong>${escapeHtml(safeFullName)}</strong>,</p>
       <p>Thank you for submitting your hiring requirement for <strong>${escapeHtml(data.companyName)}</strong>. We have received your mandate details for the <strong>${escapeHtml(data.jobTitle)}</strong> role.</p>
       <p>An Orrica Edge Enterprise Practice Lead will review your specifications and contact you <strong>${escapeHtml(RESPONSE_TIME_TEXT)}</strong> to calibrate the mandate and share candidate pipeline timelines.</p>
@@ -470,16 +362,7 @@ const sendVisitorEmployerAutoReply = async (
       <div class="notice">
         <strong>Integrity &amp; Candidate Policy:</strong> Orrica Edge strictly adheres to ethical recruitment standards. We never charge candidates any application or placement fees.
       </div>
-
-      <p>Warm regards,<br/><strong>Orrica Edge Enterprise Talent Desk</strong><br/><a href="https://www.orricaedge.com" style="color: #0284C7; text-decoration: none;">www.orricaedge.com</a></p>
-    </div>
-    <div class="footer">
-      &copy; 2026 Orrica Edge LLP. All rights reserved.
-    </div>
-  </div>
-</body>
-</html>
-`;
+  ` });
 
   await resend.emails.send({
     from: MAIL_FROM,
